@@ -1,4 +1,4 @@
-"""Cœur du lecteur : écrans, boutons et protections.
+"""Cœur du lecteur : écrans, boutons, protections et écoute hors ligne.
 
 Le même code tourne sur le Mac (simulateur) et sur le Pi. Seule la « sortie »
 change : elle reçoit les images à afficher avec `afficher(image, allume)`.
@@ -11,6 +11,10 @@ Y en bas à droite.
   (long : je n'aime pas), X pause ou lecture, Y retour à la liste.
 - Y maintenu 3 s : veille. En veille, Y maintenu 2 s : rallumage.
 - X et Y maintenus 5 s : mode configuration.
+
+Deux sources de musique :
+- « spotify » : les playlists autorisées, jouées par Soloist ;
+- « local » : les fichiers du lecteur, joués sans Internet (joueur_local.py).
 """
 import json
 import queue
@@ -18,9 +22,11 @@ import threading
 import time
 import traceback
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
-from . import config, rendu
-from .bibliotheque import Bibliotheque
+from . import config, rendu, reseau
+from .bibliotheque import Bibliotheque, charger_locales
+from .joueur_local import creer_joueur
 from .soloist import Soloist
 
 # Durées, en secondes
@@ -37,6 +43,11 @@ ECRAN_MENU = 300.0        # écran éteint après 5 min sans appui
 DUREE_COEUR = 1.8
 DUREE_TRISTE = 1.5
 RECHARGER_PLAYLISTS = 600.0
+VERIFIER_INTERNET = 30.0
+SUIVI_LOCAL = 0.5         # on lit la position du fichier en cours toutes les 0,5 s
+REPRISE_MIN = 360.0       # on retient la position des fichiers de plus de 6 min (histoires)
+REPRISE_RECUL = 5.0       # à la reprise, on recule de 5 s pour retrouver le fil
+SAUVER_POSITION = 10.0
 IMAGES_PAR_SECONDE = 8
 
 
@@ -66,11 +77,29 @@ class Lecteur:
         self.reveil_ecran = set()   # boutons dont l'appui a seulement rallumé l'écran
         self.repetitions = {}       # bouton -> nombre de pas de défilement
 
+        # Source en cours
+        self.source = "spotify"
+        self.pause_demandee = False # elle a mis Spotify en pause elle-même
+
+        # Fichiers du lecteur (hors ligne)
+        self.joueur = creer_joueur()
+        self.local = None           # {"playlist", "index", "uri", "duree", "position", "joue"}
+        self.fichier_positions = config.LOCAL / "positions.json"
+        self.positions = self._lire_positions()
+        self.prochain_suivi = 0.0
+        self.derniere_sauvegarde = 0.0
+
+        # Internet
+        self.en_ligne = True
+        self.hors_ligne_force = False   # simulateur : « couper Internet »
+        self.prochaine_verification = 0.0
+
         # Soloist et protections
         self.soloist_ok = False
+        self.spotify_connecte = None    # Soloist connecté au compte Spotify (message auth_state) ; None : pas encore su
         self.etat = {}
         self.dernier_ok = None      # (playlist autorisée, titre) joués en dernier
-        self.derniere_ecoute = -1e9 # dernier moment où sa musique jouait
+        self.derniere_ecoute = -1e9 # dernier moment où sa musique Spotify jouait
         self.dernier_retour = 0.0
         self.silence_jusqua = 0.0   # pendant le contournement, on ne corrige pas le volume
         self.transition_jusqua = 0.0  # juste après un lancement, on ne juge pas la playlist
@@ -88,15 +117,37 @@ class Lecteur:
     def evenement_bouton(self, nom, appuye):
         self.q.put(("bouton", nom, appuye, time.monotonic()))
 
+    def simuler_hors_ligne(self, hors_ligne):
+        self.q.put(("simulation", bool(hors_ligne)))
+
     def resume(self):
-        """Petit résumé de l'état, pour les essais automatiques du simulateur."""
+        """Petit résumé de l'état, pour les essais automatiques et le simulateur."""
+        try:
+            lecture = self._vue_lecture_locale() if self.source == "local" and self.local \
+                else self._vue_lecture_spotify()
+        except Exception:   # l'état change dans l'autre fil : on réessaiera au prochain appel
+            lecture = None
+        en_cours = None
+        if lecture:
+            en_cours = {
+                "nom": lecture["nom"],
+                "position_s": round(lecture["position_ms"] / 1000, 1),
+                "duree_s": round(lecture["duree_ms"] / 1000, 1),
+                "en_pause": lecture["en_pause"],
+            }
         return {
             "ecran": self.ecran,
             "allume": self.allume,
+            "source": self.source,
+            "hors_ligne": self._hors_ligne(),
+            "hors_ligne_simule": self.hors_ligne_force,
+            "spotify_connecte": self.spotify_connecte,
             "playlists": [p["nom"] for p in self.playlists],
             "sel_playlist": self.sel_playlist,
             "ouverte": self.ouverte,
             "sel_titre": self.sel_titre,
+            "local": self.local,
+            "en_cours": en_cours,
         }
 
     # Boucle principale : tout l'état est modifié ici, dans un seul fil
@@ -114,6 +165,9 @@ class Lecteur:
                 if maintenant >= self.prochain_chargement:
                     self.prochain_chargement = maintenant + RECHARGER_PLAYLISTS
                     self.taches.submit(self._charger_playlists)
+                if maintenant >= self.prochaine_verification:
+                    self.prochaine_verification = maintenant + VERIFIER_INTERNET
+                    self.taches.submit(lambda: self.q.put(("reseau", reseau.internet_disponible())))
                 self._tick(maintenant)
                 self._dessiner_si_besoin()
             except Exception:
@@ -127,15 +181,29 @@ class Lecteur:
             self._soloist(ev[1])
         elif genre == "playlists":
             self._playlists_chargees(ev[1])
+        elif genre == "reseau":
+            if ev[1] != self.en_ligne:
+                print("Internet :", "disponible" if ev[1] else "indisponible", flush=True)
+            self.en_ligne = ev[1]
+        elif genre == "simulation":
+            self._simulation_hors_ligne(ev[1])
+        elif genre == "appel":
+            ev[1]()
         self._sale = True
 
     def _charger_playlists(self):
         resultat = []
         for uri in self.cfg["playlists"]:
             try:
-                resultat.append(self.biblio.charger_playlist(uri))
+                playlist = self.biblio.charger_playlist(uri)
+                playlist["source"] = "spotify"
+                resultat.append(playlist)
             except Exception as e:
                 print("Playlist non chargée :", uri, e, flush=True)
+        try:
+            resultat += charger_locales(Path(self.cfg["dossier_musique"]))
+        except Exception as e:
+            print("Musique du lecteur non lue :", e, flush=True)
         self.q.put(("playlists", resultat))
 
     def _playlists_chargees(self, playlists):
@@ -146,10 +214,41 @@ class Lecteur:
         if self.ecran == "titres" and n:
             self.sel_titre = min(self.sel_titre, max(0, len(playlists[self.ouverte]["titres"]) - 1))
         if self.ecran == "chargement":
-            idx = self._index_playlist(self._contexte())
+            idx = self._index_playlist(self._uri_en_cours())
             if idx is not None:
                 self.sel_playlist = idx
-            self.ecran = "lecture" if idx is not None and self._en_lecture() else "playlists"
+            self.ecran = "lecture" if idx is not None and self._joue() else "playlists"
+
+    # Internet
+
+    def _hors_ligne(self):
+        return self.hors_ligne_force or not self.en_ligne
+
+    def _disponible(self, playlist):
+        """Les fichiers du lecteur sont toujours disponibles ; Spotify demande Internet, et
+        Soloist joignable et connecté au compte Spotify."""
+        return playlist.get("source") == "local" or (
+            not self._hors_ligne() and self.soloist_ok and bool(self.spotify_connecte))
+
+    def _simulation_hors_ligne(self, hors_ligne):
+        self.hors_ligne_force = hors_ligne
+        print("Simulation :", "Internet coupé" if hors_ligne else "Internet rétabli", flush=True)
+        if hors_ligne and self.source == "spotify" and self._en_lecture():
+            # Sans Internet, Spotify finit par s'arrêter : on reproduit cet arrêt. Le passage
+            # aux fichiers se fait ensuite, une seule fois, quand Soloist annonce l'arrêt
+            # (dans _soloist), comme lors d'une vraie coupure.
+            self.soloist.commande("pause")
+
+    def _basculer_hors_ligne(self):
+        """Spotify s'est arrêté faute d'Internet : on propose sa musique hors ligne."""
+        print("Spotify arrêté sans Internet : passage aux playlists du lecteur", flush=True)
+        idx = next((i for i, p in enumerate(self.playlists) if p.get("source") == "local"), None)
+        if idx is not None:
+            self.sel_playlist = idx
+        self.ecran = "playlists"
+        self.superposition = None
+        self.allume = True
+        self.dernier_appui = time.monotonic()
 
     # Soloist
 
@@ -160,7 +259,13 @@ class Lecteur:
             return
         if t == "_deconnecte":
             self.soloist_ok = False
+            self.spotify_connecte = None
             return
+        if t == "auth_state":
+            # Envoyé par Soloist à la connexion : est-il connecté au compte Spotify ?
+            self._connexion_spotify(bool(ev.get("logged_in")))
+            return
+        avant = self.etat.get("status")
         if t == "playback_state":
             for cle in ("status", "item", "context", "position", "volume", "is_active", "options"):
                 if cle in ev:
@@ -181,10 +286,23 @@ class Lecteur:
             self.etat["position"] = ev.get("position")
         elif t == "error":
             print("Soloist :", ev.get("message"), flush=True)
+            if ev.get("message") == "command requires authentication":
+                self._connexion_spotify(False)
             return
         else:
             return
+        if (avant == "playing" and self.etat.get("status") != "playing" and self.source == "spotify"
+                and self._hors_ligne() and not self.pause_demandee):
+            self._basculer_hors_ligne()
         self._proteger()
+
+    def _connexion_spotify(self, connecte):
+        """Sans connexion au compte Spotify, les playlists Spotify sont grisées, comme sans Internet."""
+        if connecte != self.spotify_connecte:
+            print("Soloist :", "connecté au compte Spotify" if connecte else
+                  f"pas connecté au compte Spotify (choisir « {self.cfg['nom_appareil']} » "
+                  "dans l'application Spotify)", flush=True)
+        self.spotify_connecte = connecte
 
     def _proteger(self):
         """Seulement les playlists autorisées, au volume choisi par les parents."""
@@ -195,6 +313,12 @@ class Lecteur:
             volume = self.etat.get("volume")
             if volume is not None and volume != self.cfg["volume"]:
                 self.soloist.commande("set_volume", volume=self.cfg["volume"])
+        if self.source == "local":
+            # Elle écoute les fichiers du lecteur : Spotify ne doit pas jouer en même temps.
+            if self.etat.get("status") == "playing" and maintenant > self.transition_jusqua:
+                print("Spotify a démarré pendant l'écoute hors ligne -> pause", flush=True)
+                self.soloist.commande("pause")
+            return
         contexte = self._contexte()
         titre = self._item_uri()
         if contexte in self.cfg["playlists"]:
@@ -222,11 +346,14 @@ class Lecteur:
                 self._jouer(*self.dernier_ok)
 
     def _titre_connu(self, contexte, titre):
-        playlist = next((p for p in self.playlists if p["uri"] == contexte), None)
+        playlist = self._playlist_par_uri(contexte)
         return playlist is None or any(t["uri"] == titre for t in playlist["titres"])
 
     def _jouer(self, contexte, titre_uri=None):
-        """Démarre une playlist à un titre précis : API Web d'abord, contournement sinon."""
+        """Démarre une playlist Spotify à un titre précis : API Web d'abord, contournement sinon."""
+        self._pause_locale()
+        self.source = "spotify"
+        self.pause_demandee = False
         self.transition_jusqua = time.monotonic() + 4.0
 
         def tache():
@@ -242,7 +369,7 @@ class Lecteur:
 
     def _jouer_secours(self, contexte, titre_uri):
         """Sans l'API Web : démarrer en silence, sauter jusqu'au titre, remettre le son."""
-        playlist = next((p for p in self.playlists if p["uri"] == contexte), None)
+        playlist = self._playlist_par_uri(contexte)
         rang = 0
         if playlist and titre_uri:
             rang = next((i for i, t in enumerate(playlist["titres"]) if t["uri"] == titre_uri), 0)
@@ -257,6 +384,109 @@ class Lecteur:
                 self.soloist.commande("skip_next")
                 time.sleep(0.15)
             self.soloist.commande("set_volume", volume=self.cfg["volume"])
+
+    # Fichiers du lecteur (hors ligne)
+
+    def _jouer_local(self, idx_playlist, idx_titre, reprendre=True):
+        """Joue un fichier. Ne change pas d'écran : quand un titre en suit un autre tout
+        seul, elle peut être en train de parcourir les listes. Renvoie False si rien ne joue."""
+        if not self.joueur:
+            print("Pas de lecteur audio pour les fichiers", flush=True)
+            return False
+        playlist = self.playlists[idx_playlist]
+        titre = playlist["titres"][idx_titre]
+        if self.etat.get("is_active") and self.etat.get("status") == "playing":
+            self.soloist.commande("pause")
+        self._sauver_position(forcer=True)
+        position = 0.0
+        if reprendre:
+            sauvee = self.positions.get(titre["uri"], 0.0)
+            if sauvee > 2 * REPRISE_RECUL:
+                position = sauvee - REPRISE_RECUL
+        duree = self.joueur.ouvrir(titre["chemin"], position, self.cfg["volume"] / 100)
+        if duree is None:
+            print("Fichier illisible :", titre["chemin"], flush=True)
+            return False
+        self.joueur.jouer()
+        self.source = "local"
+        self.local = {"playlist": playlist["uri"], "index": idx_titre, "uri": titre["uri"],
+                      "duree": duree, "position": position, "joue": True}
+        self.prochain_suivi = time.monotonic() + SUIVI_LOCAL
+        return True
+
+    def _pause_locale(self):
+        if self.local and self.local["joue"] and self.joueur:
+            self.joueur.pause()
+            self.local["joue"] = False
+            self._sauver_position(forcer=True)
+
+    def _basculer_pause_locale(self):
+        if not self.local:
+            return
+        if self.local["joue"]:
+            self._pause_locale()
+        else:
+            if self.etat.get("is_active") and self.etat.get("status") == "playing":
+                self.soloist.commande("pause")
+            self.joueur.jouer()
+            self.local["joue"] = True
+            self.prochain_suivi = time.monotonic() + SUIVI_LOCAL
+
+    def _sauter_local(self, pas):
+        playlist = self._playlist_par_uri(self.local["playlist"]) if self.local else None
+        if not playlist or not playlist["titres"]:
+            return
+        if pas < 0 and self.local["position"] > 3:
+            self.joueur.aller(0)   # comme un lecteur CD : d'abord le début du titre
+            self.local["position"] = 0.0
+            return
+        n = len(playlist["titres"])
+        self._jouer_local(self.playlists.index(playlist), (self.local["index"] + pas) % n)
+
+    def _suivre_local(self, t):
+        if self.source != "local" or not self.local or not self.joueur or t < self.prochain_suivi:
+            return
+        self.prochain_suivi = t + SUIVI_LOCAL
+        etat = self.joueur.etat()
+        if etat is None:
+            return
+        self.local["position"] = etat["position"]
+        self.local["duree"] = etat["duree"] or self.local["duree"]
+        if self.local["joue"] and not etat["joue"]:
+            # Il devait jouer et il s'est arrêté : le fichier est fini, on passe au suivant.
+            self.positions.pop(self.local["uri"], None)
+            self._ecrire_positions()
+            self.local["position"] = 0.0
+            self._sauter_local(1)
+        elif etat["joue"]:
+            self._sauver_position()
+        self._sale = True
+
+    def _sauver_position(self, forcer=False):
+        """Retient où elle en est dans les longues histoires."""
+        if not self.local or (self.local["duree"] or 0) < REPRISE_MIN:
+            return
+        maintenant = time.monotonic()
+        if not forcer and maintenant - self.derniere_sauvegarde < SAUVER_POSITION:
+            return
+        self.derniere_sauvegarde = maintenant
+        position, uri = self.local["position"], self.local["uri"]
+        if position < 2 * REPRISE_RECUL or position > self.local["duree"] - 10:
+            self.positions.pop(uri, None)
+        else:
+            self.positions[uri] = round(position, 1)
+        self._ecrire_positions()
+
+    def _lire_positions(self):
+        try:
+            return json.loads(self.fichier_positions.read_text())
+        except (FileNotFoundError, ValueError):
+            return {}
+
+    def _ecrire_positions(self):
+        tmp = self.fichier_positions.with_suffix(".tmp")
+        tmp.write_text(json.dumps(self.positions, ensure_ascii=False))
+        tmp.replace(self.fichier_positions)
 
     # Boutons
 
@@ -289,6 +519,7 @@ class Lecteur:
         self._appui_court(nom)
 
     def _tick(self, t):
+        self._suivre_local(t)
         if "X" in self.appuis and "Y" in self.appuis:
             debut = max(self.appuis["X"], self.appuis["Y"])
             if t - debut >= CONFIGURATION and "X" not in self.consommes:
@@ -330,7 +561,7 @@ class Lecteur:
 
         # Écran éteint après un moment sans appui
         if self.allume and self.ecran not in ("veille", "chargement") and not self.appuis:
-            delai = ECRAN_LECTURE if self.ecran == "lecture" and self._en_lecture() else ECRAN_MENU
+            delai = ECRAN_LECTURE if self.ecran == "lecture" and self._joue() else ECRAN_MENU
             if t - self.dernier_appui > delai:
                 self.allume = False
                 self._sale = True
@@ -349,9 +580,9 @@ class Lecteur:
                 self.sel_playlist = max(0, self.sel_playlist - 1)
             elif nom == "B":
                 self.sel_playlist = min(max(0, len(self.playlists) - 1), self.sel_playlist + 1)
-            elif nom == "X" and self.playlists:
+            elif nom == "X" and self.playlists and self._disponible(self.playlists[self.sel_playlist]):
                 self._ouvrir(self.sel_playlist)
-            elif nom == "Y" and self._contexte() in self.cfg["playlists"]:
+            elif nom == "Y" and self._peut_revenir():
                 self.ecran = "lecture"
         elif e == "titres":
             titres = self.playlists[self.ouverte]["titres"] if self.playlists else []
@@ -361,20 +592,25 @@ class Lecteur:
                 self.sel_titre = min(max(0, len(titres) - 1), self.sel_titre + 1)
             elif nom == "X" and titres:
                 playlist = self.playlists[self.ouverte]
-                self._jouer(playlist["uri"], titres[self.sel_titre]["uri"])
-                self.ecran = "lecture"
+                if playlist.get("source") == "local":
+                    if self._jouer_local(self.ouverte, self.sel_titre):
+                        self.ecran = "lecture"
+                elif self._disponible(playlist):
+                    self._jouer(playlist["uri"], titres[self.sel_titre]["uri"])
+                    self.ecran = "lecture"
             elif nom == "Y":
                 self.sel_playlist = self.ouverte
                 self.ecran = "playlists"
         elif e == "lecture":
+            local = self.source == "local" and self.local
             if nom == "A":
-                self._commande_lecture("skip_prev")
+                self._sauter_local(-1) if local else self._commande_lecture("skip_prev")
             elif nom == "B":
-                self._commande_lecture("skip_next")
+                self._sauter_local(1) if local else self._commande_lecture("skip_next")
             elif nom == "X":
-                self._lecture_pause()
+                self._basculer_pause_locale() if local else self._lecture_pause()
             elif nom == "Y":
-                idx = self._index_playlist(self._contexte())
+                idx = self._index_playlist(self._uri_en_cours())
                 if idx is not None:
                     self._ouvrir(idx)
                 else:
@@ -388,8 +624,8 @@ class Lecteur:
         self.ecran = "titres"
         playlist = self.playlists[idx]
         self.sel_titre = 0
-        if self._contexte() == playlist["uri"]:
-            en_cours = self._item_uri()
+        if self._uri_en_cours() == playlist["uri"]:
+            en_cours = self._titre_en_cours()
             self.sel_titre = next(
                 (i for i, t in enumerate(playlist["titres"]) if t["uri"] == en_cours), 0)
 
@@ -401,39 +637,51 @@ class Lecteur:
     def _lecture_pause(self):
         if not self.etat.get("is_active"):
             # Un autre appareil avait pris la main : on reprend au même endroit.
+            self.pause_demandee = False
             self.soloist.commande("activate")
         elif self.etat.get("status") == "playing":
+            self.pause_demandee = True
             self.soloist.commande("pause")
         else:
+            self.pause_demandee = False
             self.soloist.commande("play")
 
     def _aime(self, positif):
-        if self._contexte() not in self.cfg["playlists"]:
-            return   # jamais d'avis sur une musique qui n'est pas la sienne
-        item = self.etat.get("item") or {}
-        nom = ((item.get("decorations") or {}).get("identity") or {}).get("name")
+        if self.source == "local" and self.local:
+            playlist = self._playlist_par_uri(self.local["playlist"])
+            titre = playlist["titres"][self.local["index"]] if playlist else {}
+            uri, nom, contexte = self.local["uri"], titre.get("nom"), self.local["playlist"]
+        else:
+            if self._contexte() not in self.cfg["playlists"]:
+                return   # jamais d'avis sur une musique qui n'est pas la sienne
+            item = self.etat.get("item") or {}
+            uri = item.get("uri")
+            nom = ((item.get("decorations") or {}).get("identity") or {}).get("name")
+            contexte = self._contexte()
         entree = {
             "moment": time.strftime("%Y-%m-%dT%H:%M:%S"),
             "avis": "aime" if positif else "naime_pas",
-            "titre": item.get("uri"),
+            "titre": uri,
             "nom": nom,
-            "playlist": self._contexte(),
+            "playlist": contexte,
         }
         with open(self.journal, "a", encoding="utf-8") as f:
             f.write(json.dumps(entree, ensure_ascii=False) + "\n")
-        if item.get("uri"):
-            self.avis[item["uri"]] = entree["avis"]
+        if uri:
+            self.avis[uri] = entree["avis"]
         self.superposition = ("coeur" if positif else "triste", time.monotonic())
         self._sale = True
         if not positif:
-            def passer():
-                time.sleep(1.2)
-                self.soloist.commande("skip_next")
-            self.taches.submit(passer)
+            if self.source == "local":
+                threading.Timer(1.2, lambda: self.q.put(("appel", lambda: self._sauter_local(1)))).start()
+            else:
+                threading.Timer(1.2, lambda: self.soloist.commande("skip_next")).start()
 
     def _mettre_en_veille(self):
         self.superposition = None
+        self._pause_locale()
         if self.etat.get("is_active") and self.etat.get("status") == "playing":
+            self.pause_demandee = True
             self.soloist.commande("pause")
         self.ecran = "veille"
         self.allume = False
@@ -443,7 +691,7 @@ class Lecteur:
         self.superposition = None
         self.allume = True
         self.dernier_appui = time.monotonic()
-        self.ecran = "lecture" if self._contexte() in self.cfg["playlists"] else "playlists"
+        self.ecran = "lecture" if self._peut_revenir() else "playlists"
         self._sale = True
 
     # Petites aides
@@ -472,6 +720,30 @@ class Lecteur:
     def _en_lecture(self):
         return bool(self.etat.get("is_active")) and self.etat.get("status") == "playing"
 
+    def _uri_en_cours(self):
+        """La playlist en cours, quelle que soit la source."""
+        if self.source == "local" and self.local:
+            return self.local["playlist"]
+        return self._contexte()
+
+    def _titre_en_cours(self):
+        if self.source == "local" and self.local:
+            return self.local["uri"]
+        return self._item_uri()
+
+    def _joue(self):
+        if self.source == "local" and self.local:
+            return self.local["joue"]
+        return self._en_lecture()
+
+    def _peut_revenir(self):
+        if self.source == "local":
+            return bool(self.local)
+        return self._contexte() in self.cfg["playlists"]
+
+    def _playlist_par_uri(self, uri):
+        return next((p for p in self.playlists if p["uri"] == uri), None)
+
     def _index_playlist(self, uri):
         return next((i for i, p in enumerate(self.playlists) if p["uri"] == uri), None)
 
@@ -489,8 +761,11 @@ class Lecteur:
         image = rendu.dessiner(self._vue(), self.biblio.image, t)
         self.sortie.afficher(image, self.allume or bool(self.superposition))
 
-    def _vue(self):
+    def _vue_lecture_spotify(self):
         item = self.etat.get("item") or {}
+        # On ne montre que sa musique : jamais la pochette d'un contenu non autorisé.
+        if not item.get("uri") or self._contexte() not in self.cfg["playlists"]:
+            return None
         deco = item.get("decorations") or {}
         couvertures = (deco.get("visual_identity") or {}).get("cover") or []
         image = next((c["url"] for c in couvertures if c.get("size") == "default"),
@@ -503,35 +778,54 @@ class Lecteur:
         position = pos.get("position_ms") or 0
         if pos.get("timestamp_ms") and pos.get("speed"):
             position += (time.time() * 1000 - pos["timestamp_ms"]) * pos["speed"]
-        contexte = self._contexte()
-        lecture = None
-        # On ne montre que sa musique : jamais la pochette d'un contenu non autorisé.
-        if item.get("uri") and contexte in self.cfg["playlists"]:
-            lecture = {
-                "nom": (deco.get("identity") or {}).get("name") or "?",
-                "artistes": artistes,
-                "image": image,
-                "duree_ms": duree,
-                "position_ms": max(0, min(position, duree or position)),
-                "en_pause": self.etat.get("status") != "playing",
-                "avis": self.avis.get(item["uri"]),
-            }
+        return {
+            "nom": (deco.get("identity") or {}).get("name") or "?",
+            "artistes": artistes,
+            "image": image,
+            "duree_ms": duree,
+            "position_ms": max(0, min(position, duree or position)),
+            "en_pause": self.etat.get("status") != "playing",
+            "avis": self.avis.get(item["uri"]),
+        }
+
+    def _vue_lecture_locale(self):
+        playlist = self._playlist_par_uri(self.local["playlist"])
+        if not playlist or self.local["index"] >= len(playlist["titres"]):
+            return None
+        titre = playlist["titres"][self.local["index"]]
+        return {
+            "nom": titre["nom"],
+            "artistes": titre["artistes"],
+            "image": titre["image"],
+            "duree_ms": (self.local["duree"] or 0) * 1000,
+            "position_ms": (self.local["position"] or 0) * 1000,
+            "en_pause": not self.local["joue"],
+            "avis": self.avis.get(self.local["uri"]),
+        }
+
+    def _vue(self):
+        local = self.source == "local" and self.local
+        en_cours = self._uri_en_cours()
         ouverte = self.playlists[self.ouverte] if self.playlists else None
         return {
             "ecran": self.ecran,
             "allume": self.allume,
-            "soloist_ok": self.soloist_ok,
-            "autre_appareil": self.soloist_ok and bool(self.etat) and not self.etat.get("is_active"),
+            # Sans Soloist, le lecteur reste utilisable s'il a des fichiers hors ligne.
+            "soloist_ok": self.soloist_ok or any(p.get("source") == "local" for p in self.playlists),
+            "autre_appareil": (not local and self.soloist_ok and bool(self.etat)
+                               and not self.etat.get("is_active")),
+            "hors_ligne": self._hors_ligne(),
             "playlists": self.playlists,
+            "disponibles": [self._disponible(p) for p in self.playlists],
             "sel_playlist": self.sel_playlist,
-            "playlist_en_cours": self._index_playlist(contexte),
-            "peut_revenir": contexte in self.cfg["playlists"],
+            "playlist_en_cours": self._index_playlist(en_cours),
+            "peut_revenir": self._peut_revenir(),
             "ouverte": ouverte,
-            "ouverte_en_cours": bool(ouverte) and ouverte["uri"] == contexte,
+            "ouverte_en_cours": bool(ouverte) and ouverte["uri"] == en_cours,
             "sel_titre": self.sel_titre,
-            "titre_en_cours": item.get("uri"),
-            "en_lecture": self._en_lecture(),
+            "titre_en_cours": self._titre_en_cours(),
+            "en_lecture": self._joue(),
             "avis": self.avis,
-            "lecture": lecture,
+            "lecture": self._vue_lecture_locale() if local else self._vue_lecture_spotify(),
             "superposition": self.superposition,
         }
