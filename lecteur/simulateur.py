@@ -35,6 +35,10 @@ PAGE = """<!doctype html>
   .aide { color: var(--gris); max-width: 620px; text-align: center; }
   .aide b { color: var(--texte); }
   .etat { color: var(--gris); font-size: 13px; min-height: 18px; }
+  .temps { color: var(--gris); font-size: 14px; min-height: 20px; font-variant-numeric: tabular-nums; }
+  .essais { display: flex; gap: 10px; align-items: center; color: var(--gris); font-size: 14px; }
+  .essais label { display: flex; gap: 8px; align-items: center; cursor: pointer; }
+  .essais input { width: 18px; height: 18px; accent-color: var(--accent); }
 </style>
 </head>
 <body>
@@ -44,6 +48,8 @@ PAGE = """<!doctype html>
     <div class="colonne"><button data-nom="X">X</button><button data-nom="Y">Y</button></div>
   </div>
   <div class="etat" id="etat"></div>
+  <div class="temps" id="temps" title="Simulateur seulement : le lecteur n'affiche pas le temps"></div>
+  <div class="essais"><label><input type="checkbox" id="hors-ligne"> Simuler une coupure d'Internet</label></div>
   <p class="aide">Clique sur les boutons ou utilise les touches <b>A</b>, <b>B</b>, <b>X</b> et <b>Y</b> du clavier.
   Maintiens un bouton pour un appui long : <b>A</b> ou <b>B</b> 1 s sur l'écran de lecture (j'aime, je n'aime pas),
   <b>Y</b> 3 s pour éteindre, puis <b>Y</b> 2 s pour rallumer, <b>X</b> et <b>Y</b> ensemble 5 s pour la configuration.</p>
@@ -78,6 +84,23 @@ PAGE = """<!doctype html>
   });
   addEventListener('keyup', e => { const nom = touches[e.key.toLowerCase()]; if (nom) envoyer(nom, false); });
   addEventListener('blur', () => [...enfonces].forEach(nom => envoyer(nom, false)));
+  // Simulateur seulement (pour les essais) : titre en cours, position et durée.
+  const temps = document.getElementById('temps');
+  const mmss = s => { s = Math.max(0, Math.floor(s)); return Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0'); };
+  setInterval(() => {
+    fetch('/etat').then(r => r.json()).then(e => {
+      const c = e.en_cours;
+      temps.textContent = c ? c.nom + ' : ' + mmss(c.position_s) + ' / ' + mmss(c.duree_s)
+                              + (c.en_pause ? ' (pause)' : '') : '';
+    }).catch(() => { temps.textContent = ''; });
+  }, 1000);
+  const caseHorsLigne = document.getElementById('hors-ligne');
+  fetch('/etat').then(r => r.json()).then(e => { caseHorsLigne.checked = !!e.hors_ligne_simule; }).catch(() => {});
+  caseHorsLigne.addEventListener('change', () => {
+    fetch('/simulation', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+                           body: JSON.stringify({ hors_ligne: caseHorsLigne.checked }) });
+    caseHorsLigne.blur();
+  });
   Object.entries(boutons).forEach(([nom, b]) => {
     b.addEventListener('pointerdown', e => { b.setPointerCapture(e.pointerId); envoyer(nom, true); });
     b.addEventListener('pointerup', () => envoyer(nom, false));
@@ -167,15 +190,18 @@ class Simulateur:
                     pass
 
             def do_POST(self):
-                if self.path != "/bouton":
+                if self.path not in ("/bouton", "/simulation"):
                     self._envoyer(404, "text/plain", b"introuvable")
                     return
                 try:
                     taille = int(self.headers.get("Content-Length", "0"))
                     donnees = json.loads(self.rfile.read(taille) or b"{}")
-                    nom = donnees.get("nom")
-                    if nom in ("A", "B", "X", "Y") and simulateur.lecteur:
-                        simulateur.lecteur.evenement_bouton(nom, bool(donnees.get("appuye")))
+                    if simulateur.lecteur and self.path == "/bouton":
+                        nom = donnees.get("nom")
+                        if nom in ("A", "B", "X", "Y"):
+                            simulateur.lecteur.evenement_bouton(nom, bool(donnees.get("appuye")))
+                    elif simulateur.lecteur and self.path == "/simulation":
+                        simulateur.lecteur.simuler_hors_ligne(bool(donnees.get("hors_ligne")))
                     self._envoyer(204, "text/plain", b"")
                 except (ValueError, OSError):
                     self._envoyer(400, "text/plain", b"requete invalide")

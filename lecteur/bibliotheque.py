@@ -1,14 +1,19 @@
-"""Playlists, titres et images, lus avec l'API Web de Spotify.
+"""Playlists, titres et images.
 
-Tout est gardé dans local/cache/ : si Internet manque, le lecteur affiche
-la dernière version connue.
+- Playlists Spotify : lues avec l'API Web, gardées dans local/cache/. Si Internet
+  manque, le lecteur affiche la dernière version connue.
+- Playlists du lecteur (hors ligne) : un dossier par playlist dans le dossier de
+  musique. Le nom du dossier est le nom affiché, cover.jpg sert de pochette, et
+  les fichiers sont joués dans l'ordre de leur nom.
 """
 import hashlib
 import json
+import re
 import threading
 import time
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
 from PIL import Image
 
@@ -16,10 +21,55 @@ from . import config
 from .spotify_web import api
 
 ATTENTE_APRES_ECHEC = 30  # secondes avant de réessayer une image
+EXTENSIONS_AUDIO = {".mp3", ".m4a", ".aac", ".flac", ".ogg", ".opus", ".wav", ".aif", ".aiff"}
+POCHETTES = ("cover.jpg", "cover.jpeg", "cover.png", "folder.jpg", "folder.png", "pochette.jpg", "pochette.png")
+DOSSIERS_IGNORES = {"retirés", "retires"}
 
 
 def _id(uri):
     return uri.rsplit(":", 1)[-1]
+
+
+def _ordre_naturel(nom):
+    """« 2 - Titre » avant « 10 - Titre »."""
+    return [int(x) if x.isdigit() else x.lower() for x in re.split(r"(\d+)", nom)]
+
+
+def _nom_affiche(nom_fichier):
+    """« 03 - Le_petit_ours.mp3 » devient « Le petit ours »."""
+    base = Path(nom_fichier).stem
+    base = re.sub(r"^\s*\d+\s*[-._)]*\s*", "", base) or base
+    return base.replace("_", " ").strip()
+
+
+def charger_locales(dossier):
+    """Lit les playlists du lecteur : un sous-dossier = une playlist."""
+    dossier = Path(dossier)
+    if not dossier.is_dir():
+        return []
+    playlists = []
+    for sous in sorted(dossier.iterdir(), key=lambda p: _ordre_naturel(p.name)):
+        if not sous.is_dir() or sous.name.startswith(".") or sous.name.lower() in DOSSIERS_IGNORES:
+            continue
+        contenu = {f.name.lower(): f for f in sous.iterdir() if not f.name.startswith(".")}
+        fichiers = sorted((f for f in contenu.values() if f.suffix.lower() in EXTENSIONS_AUDIO),
+                          key=lambda f: _ordre_naturel(f.name))
+        if not fichiers:
+            continue
+        pochette = next((str(contenu[n]) for n in POCHETTES if n in contenu), None)
+        titres = [{
+            "uri": "local:" + f.relative_to(dossier).as_posix(),
+            "nom": _nom_affiche(f.name),
+            "artistes": sous.name,
+            "image": pochette,
+            "vignette": pochette,
+            "duree_ms": 0,
+            "jouable": True,
+            "chemin": str(f),
+        } for f in fichiers]
+        playlists.append({"uri": "local:" + sous.name, "nom": sous.name, "image": pochette,
+                          "titres": titres, "source": "local"})
+    return playlists
 
 
 def _image_adaptee(images, largeur_min):
@@ -110,7 +160,10 @@ class Bibliotheque:
     def _preparer(self, url, taille):
         cle = (url, taille)
         try:
-            fichier = self.dossier / "images" / (hashlib.sha1(url.encode()).hexdigest() + ".jpg")
+            if not url.startswith("http"):
+                fichier = Path(url)   # pochette d'une playlist du lecteur
+            else:
+                fichier = self.dossier / "images" / (hashlib.sha1(url.encode()).hexdigest() + ".jpg")
             if not fichier.exists():
                 req = urllib.request.Request(url, headers={"User-Agent": "lecteur-musique"})
                 with urllib.request.urlopen(req, timeout=15) as r:

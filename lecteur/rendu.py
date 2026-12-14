@@ -85,15 +85,21 @@ def _ecran_playlists(img, v, image_de, t):
         return
     i = v["sel_playlist"]
     playlist = playlists[i]
+    disponible = v["disponibles"][i]
     coller(img, image_de(playlist.get("image"), 150), 45, 12, 150)
-    if v["playlist_en_cours"] == i:
+    if not disponible:
+        # Playlist Spotify sans Internet (ou Soloist pas connecté au compte) : grisée, avec un nuage barré.
+        voile(img, (45, 12, 195, 162), 0.65)
+        d = ImageDraw.Draw(img)
+        badge_hors_ligne(d, 120, 87)
+    elif v["playlist_en_cours"] == i:
         egaliseur(d, 176, 140, t, anime=v["en_lecture"])
-    texte(img, playlist["nom"], police(21), 26, 170, 188, TEXTE, t)
+    texte(img, playlist["nom"], police(21), 26, 170, 188, TEXTE if disponible else ETEINT, t)
     points(d, i, len(playlists), 120, 214)
     coins(d, {
         "A": ("haut", i > 0),
         "B": ("bas", i < len(playlists) - 1),
-        "X": ("lecture", True),
+        "X": ("lecture", disponible),
         "Y": ("retour", v["peut_revenir"]),
     })
 
@@ -328,6 +334,14 @@ def egaliseur(d, x, y, t, petit=False, anime=True):
         d.rectangle((x0, y - h, x0 + largeur, y), fill=ACCENT if anime else GRIS)
 
 
+def badge_hors_ligne(d, cx, cy):
+    """Nuage barré dans un rond : il faut Internet pour cette playlist."""
+    r = 34
+    d.ellipse((cx - r, cy - r, cx + r, cy + r), fill=PASTILLE)
+    nuage(d, cx, cy + 2, GRIS, echelle=0.45)
+    d.line((cx - 22, cy + 20, cx + 22, cy - 20), fill=ROSE, width=6)
+
+
 def badge_avis(d, cx, cy, avis, r=9):
     """Petit rond avec un cœur (j'aime) ou un visage triste (je n'aime pas)."""
     if avis not in ("aime", "naime_pas"):
@@ -382,8 +396,10 @@ def telephone(d, cx, cy, couleur):
     d.ellipse((cx - 3, cy + 13, cx + 3, cy + 19), fill=couleur)
 
 
-def nuage(d, cx, cy, couleur):
-    d.ellipse((cx - 44, cy - 6, cx - 6, cy + 30), fill=couleur)
-    d.ellipse((cx - 22, cy - 30, cx + 22, cy + 14), fill=couleur)
-    d.ellipse((cx + 4, cy - 12, cx + 44, cy + 28), fill=couleur)
-    d.rectangle((cx - 26, cy + 10, cx + 26, cy + 30), fill=couleur)
+def nuage(d, cx, cy, couleur, echelle=1.0):
+    def boite(x0, y0, x1, y1):
+        return (cx + x0 * echelle, cy + y0 * echelle, cx + x1 * echelle, cy + y1 * echelle)
+    d.ellipse(boite(-44, -6, -6, 30), fill=couleur)
+    d.ellipse(boite(-22, -30, 22, 14), fill=couleur)
+    d.ellipse(boite(4, -12, 44, 28), fill=couleur)
+    d.rectangle(boite(-26, 10, 26, 30), fill=couleur)

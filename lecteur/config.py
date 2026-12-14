@@ -16,6 +16,7 @@ DEFAUT = {
     "soloist_ws": "127.0.0.1:9090",   # adresse de l'API WebSocket de Soloist
     "volume": 30,                     # volume fixé par les parents (0 à 100)
     "playlists": [],                  # adresses spotify:playlist:... autorisées, dans l'ordre
+    "dossier_musique": "",            # fichiers hors ligne ; vide = local/musique
 }
 
 
@@ -25,4 +26,6 @@ def charger():
         FICHIER.write_text(json.dumps(DEFAUT, indent=2, ensure_ascii=False) + "\n")
     cfg = dict(DEFAUT)
     cfg.update(json.loads(FICHIER.read_text()))
+    if not cfg["dossier_musique"]:
+        cfg["dossier_musique"] = str(LOCAL / "musique")
     return cfg
