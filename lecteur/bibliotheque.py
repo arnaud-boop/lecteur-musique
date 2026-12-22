@@ -36,14 +36,34 @@ def _ordre_naturel(nom):
 
 
 def _nom_affiche(nom_fichier):
-    """« 03 - Le_petit_ours.mp3 » devient « Le petit ours »."""
+    """« 03 - Le_petit_ours.mp3 » devient « Le petit ours » ; « 2026-08-28 - Le panda.m4a »
+    devient « Le panda »."""
     base = Path(nom_fichier).stem
-    base = re.sub(r"^\s*\d+\s*[-._)]*\s*", "", base) or base
+    sans_date = re.sub(r"^\s*\d{4}-\d{2}-\d{2}\s*[-._)]*\s*", "", base)
+    if sans_date != base:
+        base = sans_date or base
+    else:
+        base = re.sub(r"^\s*\d+\s*[-._)]*\s*", "", base) or base
     return base.replace("_", " ").strip()
 
 
+def _episodes_podcast(sous):
+    """Épisodes téléchargés par le lecteur (fichier .podcast.json, voir podcasts.py) :
+    nom du fichier -> infos, du plus récent au plus ancien. Vide pour un dossier des parents."""
+    try:
+        manif = json.loads((sous / ".podcast.json").read_text(encoding="utf-8"))
+        episodes = sorted(manif["episodes"].values(), key=lambda ep: -(ep.get("date") or 0))
+        return {ep["fichier"]: ep for ep in episodes}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return {}
+
+
 def charger_locales(dossier):
-    """Lit les playlists du lecteur : un sous-dossier = une playlist."""
+    """Lit les playlists du lecteur : un sous-dossier = une playlist.
+
+    Dossier de podcast : les épisodes du plus récent au plus ancien, avec leur vrai titre et
+    leur image, puis les fichiers ajoutés par les parents. Autre dossier : l'ordre des noms.
+    """
     dossier = Path(dossier)
     if not dossier.is_dir():
         return []
@@ -51,22 +71,36 @@ def charger_locales(dossier):
     for sous in sorted(dossier.iterdir(), key=lambda p: _ordre_naturel(p.name)):
         if not sous.is_dir() or sous.name.startswith(".") or sous.name.lower() in DOSSIERS_IGNORES:
             continue
+        # Les noms qui commencent par un point sont cachés : fichiers en cours de téléchargement,
+        # .podcast.json, images des épisodes.
         contenu = {f.name.lower(): f for f in sous.iterdir() if not f.name.startswith(".")}
         fichiers = sorted((f for f in contenu.values() if f.suffix.lower() in EXTENSIONS_AUDIO),
                           key=lambda f: _ordre_naturel(f.name))
         if not fichiers:
             continue
         pochette = next((str(contenu[n]) for n in POCHETTES if n in contenu), None)
-        titres = [{
-            "uri": "local:" + f.relative_to(dossier).as_posix(),
-            "nom": _nom_affiche(f.name),
-            "artistes": sous.name,
-            "image": pochette,
-            "vignette": pochette,
-            "duree_ms": 0,
-            "jouable": True,
-            "chemin": str(f),
-        } for f in fichiers]
+        episodes = _episodes_podcast(sous)
+        if episodes:
+            rang = {nom: i for i, nom in enumerate(episodes)}
+            fichiers.sort(key=lambda f: (0, rang[f.name]) if f.name in rang else (1, 0))
+
+        def image_de(ep):
+            image = ep.get("image")
+            return str(sous / image) if image and (sous / image).is_file() else pochette
+
+        titres = []
+        for f in fichiers:
+            ep = episodes.get(f.name, {})
+            titres.append({
+                "uri": "local:" + f.relative_to(dossier).as_posix(),
+                "nom": ep.get("titre") or _nom_affiche(f.name),
+                "artistes": sous.name,
+                "image": image_de(ep),
+                "vignette": image_de(ep),
+                "duree_ms": int((ep.get("duree") or 0) * 1000),
+                "jouable": True,
+                "chemin": str(f),
+            })
         playlists.append({"uri": "local:" + sous.name, "nom": sous.name, "image": pochette,
                           "titres": titres, "source": "local"})
     return playlists
