@@ -22,7 +22,8 @@ Y en bas à droite.
 
 Deux sources de musique :
 - « spotify » : les playlists autorisées, jouées par Soloist ;
-- « local » : les fichiers du lecteur, joués sans Internet (joueur_local.py).
+- « local » : les fichiers du lecteur, joués sans Internet (joueur_local.py), dont les
+  podcasts téléchargés automatiquement (podcasts.py).
 """
 import json
 import queue
@@ -35,6 +36,7 @@ from pathlib import Path
 from . import config, rendu, reseau
 from .bibliotheque import Bibliotheque, charger_locales
 from .joueur_local import creer_joueur
+from .podcasts import Podcasts
 from .soloist import Soloist
 
 # Durées, en secondes
@@ -132,10 +134,19 @@ class Lecteur:
         self._derniere_image = 0.0
         self.soloist = Soloist(self.cfg["soloist_ws"], lambda ev: self.q.put(("soloist", ev)))
 
+        # Podcasts : téléchargés dans leur propre fil, pour ne jamais ralentir la lecture
+        self.podcasts = Podcasts(
+            self.cfg["dossier_musique"],
+            lambda: (self.cfg.get("podcasts") or [], self.cfg.get("episodes_par_podcast", 20)),
+            en_ligne=lambda: not self._hors_ligne(),
+            proteges=self._proteges,
+            apres_changement=lambda: self.q.put(("appel", self._recharger_playlists)))
+
     # Entrées
 
     def demarrer(self):
         threading.Thread(target=self._boucle, name="lecteur", daemon=True).start()
+        self.podcasts.demarrer()
 
     def evenement_bouton(self, nom, appuye):
         self.q.put(("bouton", nom, appuye, time.monotonic()))
@@ -230,13 +241,35 @@ class Lecteur:
             print("Musique du lecteur non lue :", e, flush=True)
         self.q.put(("playlists", resultat))
 
+    def _recharger_playlists(self):
+        """Les fichiers ont changé (nouvel épisode de podcast) : on relit les playlists."""
+        self.prochain_chargement = 0.0
+
     def _playlists_chargees(self, playlists):
+        # Les listes peuvent changer pendant qu'elle écoute (nouvel épisode en haut de la liste,
+        # nouveau dossier) : on garde la même playlist, le même titre sélectionné et le même
+        # titre en cours, retrouvés par leur adresse.
+        def uri(liste, i):
+            return liste[i]["uri"] if 0 <= i < len(liste) else None
+        ancienne = self.playlists[self.ouverte] if 0 <= self.ouverte < len(self.playlists) else None
+        sel_uri = uri(self.playlists, self.sel_playlist)
+        titre_sel = uri(ancienne["titres"], self.sel_titre) if ancienne else None
         self.playlists = playlists
         n = len(playlists)
-        self.sel_playlist = min(self.sel_playlist, max(0, n - 1))
-        self.ouverte = min(self.ouverte, max(0, n - 1))
+        idx = self._index_playlist(sel_uri)
+        self.sel_playlist = idx if idx is not None else min(self.sel_playlist, max(0, n - 1))
+        idx = self._index_playlist(ancienne["uri"]) if ancienne else None
+        self.ouverte = idx if idx is not None else min(self.ouverte, max(0, n - 1))
         if self.ecran == "titres" and n:
-            self.sel_titre = min(self.sel_titre, max(0, len(playlists[self.ouverte]["titres"]) - 1))
+            titres = playlists[self.ouverte]["titres"]
+            idx = next((i for i, t in enumerate(titres) if t["uri"] == titre_sel), None)
+            self.sel_titre = idx if idx is not None else min(self.sel_titre, max(0, len(titres) - 1))
+        if self.local:
+            playlist = self._playlist_par_uri(self.local["playlist"])
+            idx = next((i for i, t in enumerate(playlist["titres"]) if t["uri"] == self.local["uri"]),
+                       None) if playlist else None
+            if idx is not None:
+                self.local["index"] = idx
         if self.ecran == "chargement":
             idx = self._index_playlist(self._uri_en_cours())
             if idx is not None:
@@ -815,6 +848,22 @@ class Lecteur:
         self.dernier_appui = time.monotonic()
         self.ecran = "lecture" if self._peut_revenir() else "playlists"
         self._sale = True
+
+    def _proteges(self):
+        """Appelé par le fil des podcasts avant d'effacer : les titres à ne jamais effacer
+        (ceux qui ont un cœur, et le titre en cours, même en pause). Lu dans le fil du
+        lecteur pour avoir l'état exact ; None si le lecteur ne répond pas."""
+        resultat = {}
+        fait = threading.Event()
+
+        def lire():
+            proteges = {uri for uri, avis in self.avis.items() if avis == "aime"}
+            if self.local:
+                proteges.add(self.local["uri"])
+            resultat["proteges"] = proteges
+            fait.set()
+        self.q.put(("appel", lire))
+        return resultat.get("proteges") if fait.wait(5) else None
 
     # Petites aides
 

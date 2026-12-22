@@ -18,6 +18,8 @@ DEFAUT = {
     "volume_max": 100,                # elle règle le volume de 0 à ce maximum (0 à 100)
     "playlists": [],                  # adresses spotify:playlist:... autorisées, dans l'ordre
     "dossier_musique": "",            # fichiers hors ligne ; vide = local/musique
+    "podcasts": [],                   # adresses des flux RSS des podcasts à télécharger
+    "episodes_par_podcast": 20,       # nombre d'épisodes gardés pour chaque podcast
 }
 
 

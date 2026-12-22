@@ -85,6 +85,27 @@ musique/
   sous l'écran le titre en cours, sa position, sa durée et le volume (pour les essais :
   l'écran du lecteur n'affiche pas ces chiffres).
 
+## Podcasts
+
+Le lecteur télécharge seul les derniers épisodes des podcasts choisis par les parents.
+Chaque podcast devient une playlist hors ligne, par exemple pour l'avion.
+
+- Réglages dans `local/lecteur.json` : `podcasts` (adresses des flux RSS) et
+  `episodes_par_podcast` (20 par défaut). Un podcast peut aussi s'écrire
+  `{"flux": "https://...", "nom": "Nom affiché"}`.
+- Quand le lecteur a Internet, il lit chaque flux au plus toutes les 6 heures (après un
+  échec : 1 h, puis 2 h, puis 4 h). Les téléchargements se font en arrière-plan.
+- Un dossier par podcast dans le dossier de musique, avec la pochette du podcast et
+  l'image de chaque épisode. Les épisodes vont du plus récent au plus ancien.
+- Il garde les N derniers épisodes. Un épisode qui a un cœur, ou l'épisode en cours, est
+  gardé en plus. Il n'efface que les fichiers qu'il a téléchargés lui-même.
+- Ignorés : les épisodes de moins de 3 min, les doublons (même titre) et les épisodes
+  sans vrai titre (« Podcasts natifs du... »).
+- Un épisode n'apparaît qu'une fois complet. Sans Internet, avec un flux illisible ou
+  s'il reste moins de 200 Mo de place, le lecteur garde ce qu'il a.
+- Le nom d'un fichier téléchargé ne change jamais (les avis et les reprises l'utilisent).
+  Le fichier caché `.podcast.json` du dossier garde la liste des épisodes téléchargés.
+
 ## Contenu
 
 - `lecteur/app.py` : écrans, boutons et protections.
@@ -95,12 +116,15 @@ musique/
   et dossiers de fichiers hors ligne).
 - `lecteur/joueur_local.py` et `lecteur/joueur_mac.js` : lecture des fichiers
   (mpv sur le Pi, AVFoundation sur le Mac).
+- `lecteur/podcasts.py` : téléchargement automatique des podcasts.
 - `lecteur/reseau.py` : le lecteur a-t-il Internet ?
 - `lecteur/spotify_web.py` : connexion à l'API Web de Spotify (méthode PKCE,
   sans secret). Première connexion : `python3 lecteur/spotify_web.py`
 - `outils/essai_3a.py` : essais de l'étape 3a.
 - `outils/essai_3g.py` : essais automatiques du volume, des boutons et des avis
   (étape 3g), sans Soloist, sans son et sans toucher au dossier `local/`.
+- `outils/essai_3h.py` : essais automatiques des podcasts (étape 3h), avec de faux flux
+  sur un petit serveur local, sans Internet et sans toucher au dossier `local/`.
 
 ## Fichiers locaux (jamais dans Git)
 
@@ -108,10 +132,11 @@ Le dossier `local/` est ignoré par Git. Il contient :
 
 - `config.json` : `{"spotify_client_id": "..."}`
 - `spotify_token.json` : le jeton Spotify
-- `lecteur.json` : nom de Soloist, volume de départ, volume maximum, playlists autorisées
+- `lecteur.json` : nom de Soloist, volume de départ, volume maximum, playlists autorisées,
+  podcasts
 - `volume.json` : le dernier volume qu'elle a choisi
 - `journal.jsonl` : les « j'aime », les « je n'aime pas » et les avis retirés (le
   dernier avis d'un titre compte)
 - `positions.json` : où elle en est dans les longues histoires
-- `musique/` : les fichiers audio hors ligne
+- `musique/` : les fichiers audio hors ligne, dont les podcasts téléchargés
 - `cache/` : playlists et images gardées pour aller plus vite
