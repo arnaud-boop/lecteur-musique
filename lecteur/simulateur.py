@@ -49,6 +49,7 @@ PAGE = """<!doctype html>
   </div>
   <div class="etat" id="etat"></div>
   <div class="temps" id="temps" title="Simulateur seulement : le lecteur n'affiche ni le temps ni le volume en chiffres"></div>
+  <div class="temps" id="veille" title="Simulateur seulement : le Wi-Fi est simulé, celui du Mac ne change pas"></div>
   <div class="essais"><label><input type="checkbox" id="hors-ligne"> Simuler une coupure d'Internet</label></div>
   <p class="aide">Clique sur les boutons ou utilise les touches <b>A</b>, <b>B</b>, <b>X</b> et <b>Y</b> du clavier.
   Maintiens un bouton pour un appui long.<br>
@@ -59,7 +60,9 @@ PAGE = """<!doctype html>
   <b>B</b> maintenu 1 s : titre suivant. Écran éteint : <b>A</b> ou <b>B</b> rallume l'écran et règle
   le volume tout de suite.<br>
   Partout : <b>Y</b> 3 s pour éteindre, puis <b>Y</b> 2 s pour rallumer ; <b>X</b> et <b>Y</b> ensemble 5 s
-  pour la configuration.</p>
+  pour la configuration.<br>
+  Veille automatique : 30 min sans musique ni appui, ou 2 h de musique sans appui. En veille, le Wi-Fi
+  (simulé) est coupé, après la fin des téléchargements de podcasts.</p>
 <script>
   const img = document.getElementById('ecran');
   const etat = document.getElementById('etat');
@@ -67,11 +70,17 @@ PAGE = """<!doctype html>
   const boutons = {};
   document.querySelectorAll('button[data-nom]').forEach(b => boutons[b.dataset.nom] = b);
 
+  let enVeille = false, ecranAllume = true;
+  const majEtat = () => {
+    etat.textContent = enVeille ? 'En veille : maintiens Y 2 s pour rallumer.'
+      : ecranAllume ? '' : 'Écran éteint : appuie sur un bouton pour le rallumer.';
+  };
   const flux = new EventSource('/flux');
   flux.onmessage = e => {
     const [version, allume] = e.data.split(' ');
     img.src = '/ecran.png?v=' + version;
-    etat.textContent = allume === '1' ? '' : 'Écran éteint : appuie sur un bouton pour le rallumer.';
+    ecranAllume = allume === '1';
+    majEtat();
   };
   flux.onerror = () => { etat.textContent = 'Connexion au lecteur perdue. Il redémarre peut-être.'; };
 
@@ -91,15 +100,21 @@ PAGE = """<!doctype html>
   });
   addEventListener('keyup', e => { const nom = touches[e.key.toLowerCase()]; if (nom) envoyer(nom, false); });
   addEventListener('blur', () => [...enfonces].forEach(nom => envoyer(nom, false)));
-  // Simulateur seulement (pour les essais) : titre en cours, position, durée et volume.
+  // Simulateur seulement (pour les essais) : titre en cours, position, durée et volume,
+  // veille et Wi-Fi (simulé).
   const temps = document.getElementById('temps');
+  const veille = document.getElementById('veille');
   const mmss = s => { s = Math.max(0, Math.floor(s)); return Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0'); };
   setInterval(() => {
     fetch('/etat').then(r => r.json()).then(e => {
       const c = e.en_cours;
       temps.textContent = (c ? c.nom + ' : ' + mmss(c.position_s) + ' / ' + mmss(c.duree_s)
                                + (c.en_pause ? ' (pause)' : '') + ', ' : '') + 'volume ' + e.volume + ' %';
-    }).catch(() => { temps.textContent = ''; });
+      veille.textContent = (e.veille ? 'En veille' : 'Allumé') + ', Wi-Fi (simulé) : ' + e.wifi
+                           + (e.podcasts_en_cours ? ', podcasts en cours de téléchargement' : '');
+      enVeille = e.veille;
+      majEtat();
+    }).catch(() => { temps.textContent = ''; veille.textContent = ''; });
   }, 1000);
   const caseHorsLigne = document.getElementById('hors-ligne');
   fetch('/etat').then(r => r.json()).then(e => { caseHorsLigne.checked = !!e.hors_ligne_simule; }).catch(() => {});
