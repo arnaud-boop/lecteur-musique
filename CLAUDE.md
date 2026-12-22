@@ -49,7 +49,7 @@
   Confidentialité et sécurité > Réseau local, activer Spotify (et Terminal si macOS le
   demande). Première connexion : choisir « Test Soloist » dans la liste des appareils
   de Spotify. Soloist garde ensuite la session dans `~/soloist-test/data`.
-- Simulateur : `python3 -m lecteur` (Python 3.14 de python.org, Pillow déjà installé),
+- Simulateur : `python3.14 -m lecteur` (Python 3.14 de python.org, Pillow déjà installé),
   puis http://127.0.0.1:8090. Le lancer avec Bash en arrière-plan, puis l'ouvrir dans
   le navigateur intégré avec son adresse (le fichier launch.json n'est pas pris en
   compte dans ce dossier). Pour l'arrêter : `kill` sur le processus qui écoute le port
@@ -60,6 +60,6 @@
   une coupure d'Internet. Sous l'écran, la page affiche le titre en cours, sa position
   et sa durée (le lecteur, lui, n'affiche pas le temps).
 - Réglages locaux dans `local/lecteur.json`. Jeton Spotify dans `local/spotify_token.json`
-  (première connexion : `python3 lecteur/spotify_web.py`).
+  (première connexion : `python3.14 lecteur/spotify_web.py`).
 - Sur le Mac, les fichiers hors ligne sont lus par `lecteur/joueur_mac.js` (AVFoundation
   via osascript). Sur le Pi, ce sera mpv (`JoueurMpv`, pas encore testé).

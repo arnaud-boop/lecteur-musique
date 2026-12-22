@@ -7,8 +7,16 @@ Les boutons arrivent par `evenement_bouton(nom, appuye)`.
 Boutons : A en haut à gauche, B en bas à gauche, X en haut à droite,
 Y en bas à droite.
 - Partout : A monte, B descend, X ouvre ou choisit, Y revient en arrière.
-- Écran Lecture : A titre précédent (long : j'aime), B titre suivant
-  (long : je n'aime pas), X pause ou lecture, Y retour à la liste.
+- Liste des titres : A ou B maintenu 1 s : j'aime ou je n'aime pas sur le titre
+  sélectionné. Le même geste sur un titre qui a déjà cet avis le retire.
+  B sur le dernier titre revient au premier, A sur le premier va au dernier.
+- Écran Lecture : A plus fort, B moins fort (une barre de volume s'affiche 2 s),
+  A maintenu 1 s : titre précédent, B maintenu 1 s : titre suivant,
+  X pause ou lecture, Y retour à la liste.
+- Écran éteint : le premier appui rallume seulement l'écran. Sur l'écran Lecture,
+  un appui court sur A ou B rallume l'écran et change aussi le volume.
+- Volume : elle le règle elle-même, de 0 au volume maximum des parents (100 % par
+  défaut). Le même volume vaut pour Spotify et pour les fichiers.
 - Y maintenu 3 s : veille. En veille, Y maintenu 2 s : rallumage.
 - X et Y maintenus 5 s : mode configuration.
 
@@ -30,8 +38,8 @@ from .joueur_local import creer_joueur
 from .soloist import Soloist
 
 # Durées, en secondes
-APPUI_LONG = 1.0          # j'aime / je n'aime pas
-REPETITION_DEBUT = 0.6    # A ou B maintenu dans une liste : défilement
+APPUI_LONG = 1.0          # écran Lecture : titre précédent ou suivant ; liste des titres : j'aime
+REPETITION_DEBUT = 0.6    # A ou B maintenu sur l'écran des playlists : défilement
 REPETITION_PAS = 0.25
 LUNE_DEBUT = 0.8          # Y maintenu : la lune apparaît
 LUNE_FIN = 3.0            # Y maintenu : veille
@@ -42,6 +50,13 @@ ECRAN_LECTURE = 20.0      # écran éteint après 20 s de musique sans appui
 ECRAN_MENU = 300.0        # écran éteint après 5 min sans appui
 DUREE_COEUR = 1.8
 DUREE_TRISTE = 1.5
+DUREE_VOLUME = 2.0        # la barre de volume reste 2 s après le dernier appui
+PAS_VOLUME = 10           # un appui sur A ou B change le volume de 10 %
+SUIVI_SELECTION = 10.0    # après « je n'aime pas », la sélection attend le titre suivant au plus 10 s
+# Superpositions qui disparaissent seules, et leur durée (« _retire » : avis retiré, en gris)
+DUREES_SUPERPOSITION = {"coeur": DUREE_COEUR, "coeur_retire": DUREE_COEUR,
+                        "triste": DUREE_TRISTE, "triste_retire": DUREE_TRISTE,
+                        "volume": DUREE_VOLUME}
 RECHARGER_PLAYLISTS = 600.0
 VERIFIER_INTERNET = 30.0
 SUIVI_LOCAL = 0.5         # on lit la position du fichier en cours toutes les 0,5 s
@@ -69,13 +84,21 @@ class Lecteur:
         self.sel_playlist = 0
         self.ouverte = 0
         self.sel_titre = 0
-        self.superposition = None   # ("coeur", début), ("triste", début), ("lune", part), ("soleil", part)
+        # ("coeur", début), ("triste", début), avec « _retire » quand l'avis est retiré,
+        # ("volume", début), ("lune", part), ("soleil", part)
+        self.superposition = None
+        self.suivi_selection = None # après « je n'aime pas » : (titre rejeté, playlist, échéance)
 
         # Boutons
         self.appuis = {}            # bouton -> moment de l'appui
         self.consommes = set()      # boutons dont l'action longue a déjà eu lieu
         self.reveil_ecran = set()   # boutons dont l'appui a seulement rallumé l'écran
+        self.reveil_volume = set()  # A ou B sur l'écran Lecture éteint : rallume, et règle le volume si l'appui est court
         self.repetitions = {}       # bouton -> nombre de pas de défilement
+
+        # Volume : le dernier qu'elle a choisi, gardé pour le redémarrage
+        self.fichier_volume = config.LOCAL / "volume.json"
+        self.volume = self._lire_volume()
 
         # Source en cours
         self.source = "spotify"
@@ -148,6 +171,7 @@ class Lecteur:
             "sel_titre": self.sel_titre,
             "local": self.local,
             "en_cours": en_cours,
+            "volume": self.volume,
         }
 
     # Boucle principale : tout l'état est modifié ici, dans un seul fil
@@ -305,14 +329,15 @@ class Lecteur:
         self.spotify_connecte = connecte
 
     def _proteger(self):
-        """Seulement les playlists autorisées, au volume choisi par les parents."""
+        """Seulement les playlists autorisées, au volume qu'elle a choisi."""
         if not self.etat.get("is_active"):
             return
         maintenant = time.monotonic()
         if maintenant > self.silence_jusqua:
+            # Un autre appareil (le téléphone d'un parent) a changé le volume : on remet le sien.
             volume = self.etat.get("volume")
-            if volume is not None and volume != self.cfg["volume"]:
-                self.soloist.commande("set_volume", volume=self.cfg["volume"])
+            if volume is not None and volume != self.volume:
+                self.soloist.commande("set_volume", volume=self.volume)
         if self.source == "local":
             # Elle écoute les fichiers du lecteur : Spotify ne doit pas jouer en même temps.
             if self.etat.get("status") == "playing" and maintenant > self.transition_jusqua:
@@ -383,7 +408,7 @@ class Lecteur:
             for _ in range(rang):
                 self.soloist.commande("skip_next")
                 time.sleep(0.15)
-            self.soloist.commande("set_volume", volume=self.cfg["volume"])
+            self.soloist.commande("set_volume", volume=self.volume)
 
     # Fichiers du lecteur (hors ligne)
 
@@ -403,7 +428,7 @@ class Lecteur:
             sauvee = self.positions.get(titre["uri"], 0.0)
             if sauvee > 2 * REPRISE_RECUL:
                 position = sauvee - REPRISE_RECUL
-        duree = self.joueur.ouvrir(titre["chemin"], position, self.cfg["volume"] / 100)
+        duree = self.joueur.ouvrir(titre["chemin"], position, self.volume / 100)
         if duree is None:
             print("Fichier illisible :", titre["chemin"], flush=True)
             return False
@@ -498,7 +523,12 @@ class Lecteur:
             self.dernier_appui = t
             if not self.allume and self.ecran != "veille":
                 self.allume = True
-                self.reveil_ecran.add(nom)
+                if self.ecran == "lecture" and nom in ("A", "B"):
+                    # Écran Lecture : un appui court sur A ou B change aussi le volume tout de
+                    # suite (au relâchement). Maintenu 1 s, il rallume seulement l'écran.
+                    self.reveil_volume.add(nom)
+                else:
+                    self.reveil_ecran.add(nom)
             return
         t0 = self.appuis.pop(nom, None)
         if t0 is None:
@@ -507,6 +537,7 @@ class Lecteur:
         deja = nom in self.consommes or nom in self.reveil_ecran or self.repetitions.get(nom)
         self.consommes.discard(nom)
         self.reveil_ecran.discard(nom)
+        self.reveil_volume.discard(nom)
         self.repetitions.pop(nom, None)
         if self.superposition and self.superposition[0] in ("lune", "soleil"):
             self.superposition = None   # relâché trop tôt : on annule
@@ -514,12 +545,13 @@ class Lecteur:
             return
         if nom == "Y" and duree >= LUNE_DEBUT:
             return
-        if nom in ("A", "B") and self.ecran == "lecture" and duree >= APPUI_LONG:
+        if nom in ("A", "B") and self.ecran in ("lecture", "titres") and duree >= APPUI_LONG:
             return
         self._appui_court(nom)
 
     def _tick(self, t):
         self._suivre_local(t)
+        self._suivre_selection(t)
         if "X" in self.appuis and "Y" in self.appuis:
             debut = max(self.appuis["X"], self.appuis["Y"])
             if t - debut >= CONFIGURATION and "X" not in self.consommes:
@@ -547,12 +579,15 @@ class Lecteur:
                 else:
                     self.superposition = ("lune", (d - LUNE_DEBUT) / (LUNE_FIN - LUNE_DEBUT))
                     self._sale = True
-            elif nom in self.reveil_ecran:
+            elif nom in self.reveil_ecran or nom in self.reveil_volume:
                 continue
             elif nom in ("A", "B") and self.ecran == "lecture" and d >= APPUI_LONG:
                 self.consommes.add(nom)
-                self._aime(nom == "A")
-            elif nom in ("A", "B") and self.ecran in ("playlists", "titres") and d >= REPETITION_DEBUT:
+                self._sauter(-1 if nom == "A" else 1)
+            elif nom in ("A", "B") and self.ecran == "titres" and d >= APPUI_LONG:
+                self.consommes.add(nom)
+                self._aime_selection(nom == "A")
+            elif nom in ("A", "B") and self.ecran == "playlists" and d >= REPETITION_DEBUT:
                 attendu = 1 + int((d - REPETITION_DEBUT) / REPETITION_PAS)
                 while self.repetitions.get(nom, 0) < attendu:
                     self.repetitions[nom] = self.repetitions.get(nom, 0) + 1
@@ -566,15 +601,16 @@ class Lecteur:
                 self.allume = False
                 self._sale = True
 
-        # Fin du cœur et du visage triste
-        if self.superposition and self.superposition[0] in ("coeur", "triste"):
-            duree = DUREE_COEUR if self.superposition[0] == "coeur" else DUREE_TRISTE
-            if t - self.superposition[1] > duree:
+        # Fin du cœur, du visage triste et de la barre de volume
+        if self.superposition and self.superposition[0] in DUREES_SUPERPOSITION:
+            if t - self.superposition[1] > DUREES_SUPERPOSITION[self.superposition[0]]:
                 self.superposition = None
                 self._sale = True
 
     def _appui_court(self, nom):
         e = self.ecran
+        if self.superposition and self.superposition[0] == "volume" and nom not in ("A", "B"):
+            self.superposition = None   # la barre de volume ne cache pas la pause
         if e == "playlists":
             if nom == "A":
                 self.sel_playlist = max(0, self.sel_playlist - 1)
@@ -586,10 +622,11 @@ class Lecteur:
                 self.ecran = "lecture"
         elif e == "titres":
             titres = self.playlists[self.ouverte]["titres"] if self.playlists else []
-            if nom == "A":
-                self.sel_titre = max(0, self.sel_titre - 1)
-            elif nom == "B":
-                self.sel_titre = min(max(0, len(titres) - 1), self.sel_titre + 1)
+            # En boucle : B sur le dernier titre revient au premier, A sur le premier va au dernier.
+            if nom == "A" and titres:
+                self.sel_titre = (self.sel_titre - 1) % len(titres)
+            elif nom == "B" and titres:
+                self.sel_titre = (self.sel_titre + 1) % len(titres)
             elif nom == "X" and titres:
                 playlist = self.playlists[self.ouverte]
                 if playlist.get("source") == "local":
@@ -604,9 +641,9 @@ class Lecteur:
         elif e == "lecture":
             local = self.source == "local" and self.local
             if nom == "A":
-                self._sauter_local(-1) if local else self._commande_lecture("skip_prev")
+                self._changer_volume(1)
             elif nom == "B":
-                self._sauter_local(1) if local else self._commande_lecture("skip_next")
+                self._changer_volume(-1)
             elif nom == "X":
                 self._basculer_pause_locale() if local else self._lecture_pause()
             elif nom == "Y":
@@ -629,6 +666,57 @@ class Lecteur:
             self.sel_titre = next(
                 (i for i, t in enumerate(playlist["titres"]) if t["uri"] == en_cours), 0)
 
+    def _sauter(self, pas):
+        """Titre suivant (pas = 1) ou précédent (pas = -1), quelle que soit la source."""
+        if self.superposition and self.superposition[0] == "volume":
+            self.superposition = None
+        if self.source == "local" and self.local:
+            self._sauter_local(pas)
+        else:
+            self._commande_lecture("skip_next" if pas > 0 else "skip_prev")
+
+    # Volume
+
+    def _volume_max(self):
+        try:
+            return max(0, min(100, int(self.cfg.get("volume_max", 100))))
+        except (TypeError, ValueError):
+            return 100
+
+    def _changer_volume(self, sens):
+        """A : plus fort, B : moins fort. Par pas de PAS_VOLUME, sans dépasser le volume maximum."""
+        v, pas = self.volume, PAS_VOLUME
+        v = (v // pas + 1) * pas if sens > 0 else (-(-v // pas) - 1) * pas   # on se cale sur les pas
+        v = max(0, min(self._volume_max(), v))
+        self.superposition = ("volume", time.monotonic())
+        if v != self.volume:
+            self.volume = v
+            self._ecrire_volume()
+            self._appliquer_volume()
+
+    def _appliquer_volume(self):
+        """Le même volume pour les fichiers et pour Spotify."""
+        if self.local and self.joueur:
+            self.joueur.volume(self.volume / 100)
+        # Soloist inactif ou contournement en cours : _proteger remettra le volume ensuite.
+        if self.etat.get("is_active") and time.monotonic() > self.silence_jusqua:
+            self.soloist.commande("set_volume", volume=self.volume)
+
+    def _lire_volume(self):
+        try:
+            v = json.loads(self.fichier_volume.read_text())["volume"]
+        except (FileNotFoundError, ValueError, KeyError, TypeError):
+            v = self.cfg.get("volume", 30)   # avant son premier réglage : le volume de départ
+        try:
+            return max(0, min(self._volume_max(), int(v)))
+        except (TypeError, ValueError):
+            return min(30, self._volume_max())
+
+    def _ecrire_volume(self):
+        tmp = self.fichier_volume.with_suffix(".tmp")
+        tmp.write_text(json.dumps({"volume": self.volume}))
+        tmp.replace(self.fichier_volume)
+
     def _commande_lecture(self, commande):
         if not self.etat.get("is_active"):
             self.soloist.commande("activate")
@@ -646,36 +734,70 @@ class Lecteur:
             self.pause_demandee = False
             self.soloist.commande("play")
 
-    def _aime(self, positif):
-        if self.source == "local" and self.local:
-            playlist = self._playlist_par_uri(self.local["playlist"])
-            titre = playlist["titres"][self.local["index"]] if playlist else {}
-            uri, nom, contexte = self.local["uri"], titre.get("nom"), self.local["playlist"]
-        else:
-            if self._contexte() not in self.cfg["playlists"]:
-                return   # jamais d'avis sur une musique qui n'est pas la sienne
-            item = self.etat.get("item") or {}
-            uri = item.get("uri")
-            nom = ((item.get("decorations") or {}).get("identity") or {}).get("name")
-            contexte = self._contexte()
+    def _aime_selection(self, positif):
+        """Liste des titres, A ou B maintenu 1 s : j'aime ou je n'aime pas sur le titre sélectionné."""
+        if not self.playlists:
+            return
+        playlist = self.playlists[self.ouverte]
+        if not playlist["titres"]:
+            return
+        titre = playlist["titres"][min(self.sel_titre, len(playlist["titres"]) - 1)]
+        self._aime(positif, titre["uri"], titre.get("nom"), playlist["uri"])
+
+    def _aime(self, positif, uri, nom, contexte):
+        avis = "aime" if positif else "naime_pas"
+        # Le même geste sur un titre qui a déjà cet avis le retire.
+        retire = bool(uri) and self.avis.get(uri) == avis
+        # Seulement si ce titre joue vraiment (pas en pause) : « je n'aime pas » passe au suivant.
+        joue = (self._joue() and self._uri_en_cours() == contexte
+                and self._titre_en_cours() == uri)
         entree = {
             "moment": time.strftime("%Y-%m-%dT%H:%M:%S"),
-            "avis": "aime" if positif else "naime_pas",
+            "avis": "retire" if retire else avis,
             "titre": uri,
             "nom": nom,
             "playlist": contexte,
         }
         with open(self.journal, "a", encoding="utf-8") as f:
             f.write(json.dumps(entree, ensure_ascii=False) + "\n")
-        if uri:
-            self.avis[uri] = entree["avis"]
-        self.superposition = ("coeur" if positif else "triste", time.monotonic())
+        if uri and retire:
+            self.avis.pop(uri, None)
+        elif uri:
+            self.avis[uri] = avis
+        genre = "coeur" if positif else "triste"
+        self.superposition = (genre + "_retire" if retire else genre, time.monotonic())
         self._sale = True
-        if not positif:
-            if self.source == "local":
-                threading.Timer(1.2, lambda: self.q.put(("appel", lambda: self._sauter_local(1)))).start()
-            else:
-                threading.Timer(1.2, lambda: self.soloist.commande("skip_next")).start()
+        if not positif and joue and not retire:
+            def suivant():
+                if self._titre_en_cours() == uri:   # elle n'a pas changé de titre entre-temps
+                    self.suivi_selection = (uri, contexte, time.monotonic() + SUIVI_SELECTION)
+                    self._sauter(1)
+            threading.Timer(1.2, lambda: self.q.put(("appel", suivant))).start()
+
+    def _suivre_selection(self, t):
+        """Après « je n'aime pas » sur le titre qui joue : quand le titre suivant démarre, la
+        sélection de la liste passe sur lui, si elle est encore sur le titre rejeté."""
+        if not self.suivi_selection:
+            return
+        rejete, contexte, echeance = self.suivi_selection
+        en_cours = self._titre_en_cours()
+        if t > echeance:
+            self.suivi_selection = None
+            return
+        if not en_cours or en_cours == rejete:
+            return   # Spotify n'a pas encore changé de titre : on attend
+        self.suivi_selection = None
+        if not self.playlists or self._uri_en_cours() != contexte:
+            return
+        playlist = self.playlists[self.ouverte]
+        titres = playlist["titres"]
+        if (playlist["uri"] != contexte or not 0 <= self.sel_titre < len(titres)
+                or titres[self.sel_titre]["uri"] != rejete):
+            return   # elle a bougé la sélection entre-temps : on n'y touche pas
+        idx = next((i for i, titre in enumerate(titres) if titre["uri"] == en_cours), None)
+        if idx is not None:
+            self.sel_titre = idx
+            self._sale = True
 
     def _mettre_en_veille(self):
         self.superposition = None
@@ -705,8 +827,12 @@ class Lecteur:
                         entree = json.loads(ligne)
                     except ValueError:
                         continue
-                    if entree.get("titre") and entree.get("avis") in ("aime", "naime_pas"):
+                    if not entree.get("titre"):
+                        continue
+                    if entree.get("avis") in ("aime", "naime_pas"):
                         avis[entree["titre"]] = entree["avis"]
+                    elif entree.get("avis") == "retire":
+                        avis.pop(entree["titre"], None)
         except FileNotFoundError:
             pass
         return avis
@@ -826,6 +952,9 @@ class Lecteur:
             "titre_en_cours": self._titre_en_cours(),
             "en_lecture": self._joue(),
             "avis": self.avis,
+            "volume": self.volume,
+            "volume_max": self._volume_max(),
+            "pas_volume": PAS_VOLUME,
             "lecture": self._vue_lecture_locale() if local else self._vue_lecture_spotify(),
             "superposition": self.superposition,
         }

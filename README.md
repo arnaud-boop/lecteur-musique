@@ -17,22 +17,45 @@ Les boutons se cliquent à la souris, ou avec les touches A, B, X et Y du clavie
 
 A en haut à gauche, B en bas à gauche, X en haut à droite, Y en bas à droite.
 
-| Bouton | Partout | Écran Lecture |
-|---|---|---|
-| A | Monter | Titre précédent. Maintenu 1 s : j'aime |
-| B | Descendre | Titre suivant. Maintenu 1 s : je n'aime pas |
-| X | Ouvrir, choisir | Pause ou lecture |
-| Y | Retour | Retour à la liste des titres |
+| Bouton | Partout | Liste des titres | Écran Lecture |
+|---|---|---|---|
+| A | Monter | Monter. Maintenu 1 s : j'aime | Plus fort. Maintenu 1 s : titre précédent |
+| B | Descendre | Descendre. Maintenu 1 s : je n'aime pas | Moins fort. Maintenu 1 s : titre suivant |
+| X | Ouvrir, choisir | Jouer le titre | Pause ou lecture |
+| Y | Retour | Retour aux playlists | Retour à la liste des titres |
 
+- Liste des titres : B sur le dernier titre revient au premier, A sur le premier va
+  au dernier. « J'aime » affiche un cœur, « je n'aime pas » un visage triste. Sur le
+  titre qui joue, « je n'aime pas » passe au titre suivant, et la sélection passe sur
+  lui (si elle n'a pas bougé entre-temps) ; sur un autre titre, ou en pause, l'avis est
+  seulement noté.
+- Retirer un avis : le même geste sur un titre qui a déjà cet avis le retire (A maintenu
+  sur un titre qui a un cœur, B maintenu sur un titre qui a un visage triste). Le
+  symbole s'affiche en gris, le badge disparaît, et le titre continue. Une troisième
+  fois, l'avis revient.
+- Écran des playlists : A ou B maintenu fait défiler la liste.
+- L'écran s'éteint après 20 s de musique, ou 5 min sans appui. Le premier appui le
+  rallume seulement. Exception sur l'écran Lecture : un appui court sur A ou B rallume
+  l'écran et change le volume tout de suite (maintenu 1 s, il rallume seulement).
 - Y maintenu 3 s : veille. En veille, Y maintenu 2 s : rallumage.
 - X et Y maintenus 5 s : mode configuration.
+
+## Volume
+
+- Elle règle le volume avec A et B sur l'écran Lecture, par pas de 10 %. Une barre
+  de volume s'affiche 2 s. Si l'écran est éteint, le premier appui court règle déjà
+  le volume.
+- De 0 au volume maximum (`volume_max` dans `local/lecteur.json`, 100 % par défaut).
+- Le même volume vaut pour Spotify et pour les fichiers. Le lecteur retient son
+  dernier volume dans `local/volume.json`, et le retrouve au redémarrage. Avant son
+  premier réglage, il part du réglage `volume` de `local/lecteur.json`.
 
 ## Protections
 
 - Seules les playlists de `local/lecteur.json` peuvent jouer. Tout autre contenu
   (par exemple lancé par erreur depuis le téléphone d'un parent) est arrêté, et
   le lecteur revient à la musique de l'enfant.
-- Le volume reste celui choisi par les parents.
+- Si un autre appareil change le volume, le lecteur remet celui qu'elle a choisi.
 - Lecture dans l'ordre, en boucle sur la playlist.
 
 ## Écoute hors ligne
@@ -59,8 +82,8 @@ musique/
   première playlist hors ligne.
 - Lecture : mpv sur le Pi ; AVFoundation (macOS) dans le simulateur, sans rien
   installer. Le simulateur a une case « Simuler une coupure d'Internet », et affiche
-  sous l'écran le titre en cours, sa position et sa durée (pour les essais : l'écran
-  du lecteur n'affiche pas le temps).
+  sous l'écran le titre en cours, sa position, sa durée et le volume (pour les essais :
+  l'écran du lecteur n'affiche pas ces chiffres).
 
 ## Contenu
 
@@ -76,6 +99,8 @@ musique/
 - `lecteur/spotify_web.py` : connexion à l'API Web de Spotify (méthode PKCE,
   sans secret). Première connexion : `python3 lecteur/spotify_web.py`
 - `outils/essai_3a.py` : essais de l'étape 3a.
+- `outils/essai_3g.py` : essais automatiques du volume, des boutons et des avis
+  (étape 3g), sans Soloist, sans son et sans toucher au dossier `local/`.
 
 ## Fichiers locaux (jamais dans Git)
 
@@ -83,8 +108,10 @@ Le dossier `local/` est ignoré par Git. Il contient :
 
 - `config.json` : `{"spotify_client_id": "..."}`
 - `spotify_token.json` : le jeton Spotify
-- `lecteur.json` : nom de Soloist, volume, playlists autorisées
-- `journal.jsonl` : les « j'aime » et « je n'aime pas »
+- `lecteur.json` : nom de Soloist, volume de départ, volume maximum, playlists autorisées
+- `volume.json` : le dernier volume qu'elle a choisi
+- `journal.jsonl` : les « j'aime », les « je n'aime pas » et les avis retirés (le
+  dernier avis d'un titre compte)
 - `positions.json` : où elle en est dans les longues histoires
 - `musique/` : les fichiers audio hors ligne
 - `cache/` : playlists et images gardées pour aller plus vite

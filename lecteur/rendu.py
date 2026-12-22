@@ -72,7 +72,7 @@ def dessiner(v, image_de, t):
     elif e == "lecture":
         _ecran_lecture(img, v, image_de, t)
     if sup:
-        _superposition(img, sup, t)
+        _superposition(img, sup, t, v)
     return img
 
 
@@ -132,8 +132,8 @@ def _ecran_titres(img, v, image_de, t):
     if not n:
         texte(img, "Playlist vide", police(16), 26, 110, 188, GRIS, t)
     coins(d, {
-        "A": ("haut", sel > 0),
-        "B": ("bas", sel < n - 1),
+        "A": ("haut", n > 1),   # la liste tourne en boucle
+        "B": ("bas", n > 1),
         "X": ("lecture", n > 0),
         "Y": ("retour", True),
     })
@@ -164,8 +164,8 @@ def _ecran_lecture(img, v, image_de, t):
         d.rounded_rectangle((x0, y - 3, x0 + max(6, int((x1 - x0) * part)), y + 3), 3, fill=ACCENT)
     joue = not lecture["en_pause"] and not v["autre_appareil"]
     coins(d, {
-        "A": ("precedent", True),
-        "B": ("suivant", True),
+        "A": ("plus", v["volume"] < v["volume_max"]),
+        "B": ("moins", v["volume"] > 0),
         "X": ("pause" if joue else "lecture", True),
         "Y": ("retour", True),
     })
@@ -191,23 +191,54 @@ def _ecran_config(img):
     coins(d, {"Y": ("retour", True)})
 
 
-# Superpositions : cœur, visage triste, lune (veille), soleil (réveil)
+# Superpositions : cœur, visage triste (en gris : avis retiré), volume, lune (veille),
+# soleil (réveil)
 
-def _superposition(img, sup, t):
+def _superposition(img, sup, t, v):
     genre = sup[0]
-    if genre in ("coeur", "triste"):
+    if genre == "volume":
+        if v["ecran"] == "lecture":
+            _volume(img, v["volume"], v["volume_max"], v["pas_volume"])
+    elif genre in ("coeur", "triste", "coeur_retire", "triste_retire"):
         voile(img, (0, 0, TAILLE, TAILLE), 0.55)
         d = ImageDraw.Draw(img)
         echelle = min(1.0, (t - sup[1]) / 0.25)
-        if genre == "coeur":
-            coeur(d, 120, 118, 120 * echelle, ROSE)
+        retire = genre.endswith("_retire")
+        if genre.startswith("coeur"):
+            coeur(d, 120, 118, 120 * echelle, GRIS if retire else ROSE)
         else:
-            visage_triste(d, 120, 120, 52 * echelle, BLEU, (18, 22, 38))
+            visage_triste(d, 120, 120, 52 * echelle, GRIS if retire else BLEU, (18, 22, 38))
     elif genre == "lune":
         voile(img, (0, 0, TAILLE, TAILLE), 0.7)
         d = ImageDraw.Draw(img)
         anneau(d, 120, 120, 64, sup[1])
         lune(d, 120, 120, 38)
+
+
+def _volume(img, volume, volume_max, pas):
+    """Barre de volume : un haut-parleur et des marches qui montent, une par appui.
+
+    Seuls A (plus fort) et B (moins fort) restent visibles dans les coins. Les marches
+    au-dessus du volume maximum des parents sont seulement dessinées en contour.
+    """
+    voile(img, (0, 0, TAILLE, TAILLE), 0.85)
+    d = ImageDraw.Draw(img)
+    coins(d, {"A": ("plus", volume < volume_max), "B": ("moins", volume > 0)})
+    haut_parleur(d, 120, 62, volume, TEXTE)
+    n = max(1, round(100 / pas))
+    x0, x1, bas, h_min, h_max, ecart = 40, 200, 202, 12, 78, 4
+    largeur = (x1 - x0 - ecart * (n - 1)) / n
+    for k in range(n):
+        niveau = (k + 1) * pas
+        x = x0 + k * (largeur + ecart)
+        h = h_min + (h_max - h_min) * k / max(1, n - 1)
+        boite = (x, bas - h, x + largeur, bas)
+        if niveau <= volume + pas / 2:
+            d.rounded_rectangle(boite, 3, fill=ACCENT)
+        elif niveau <= volume_max + pas / 2:
+            d.rounded_rectangle(boite, 3, fill=PISTE)
+        else:
+            d.rounded_rectangle(boite, 3, outline=PISTE, width=2)
 
 
 def _soleil(img, part):
@@ -245,6 +276,11 @@ def icone(d, genre, cx, cy, couleur, r=7):
     elif genre == "retour":
         d.polygon([(cx - r, cy), (cx - r * 0.1, cy - r * 0.85), (cx - r * 0.1, cy + r * 0.85)], fill=couleur)
         d.rectangle((cx - r * 0.2, cy - r * 0.3, cx + r, cy + r * 0.3), fill=couleur)
+    elif genre in ("plus", "moins"):
+        w = r * 0.32
+        d.rectangle((cx - r, cy - w, cx + r, cy + w), fill=couleur)
+        if genre == "plus":
+            d.rectangle((cx - w, cy - r, cx + w, cy + r), fill=couleur)
     elif genre == "precedent":
         d.rectangle((cx - r, cy - r * 0.8, cx - r * 0.65, cy + r * 0.8), fill=couleur)
         d.polygon([(cx - r * 0.55, cy), (cx + r, cy - r * 0.8), (cx + r, cy + r * 0.8)], fill=couleur)
@@ -378,6 +414,20 @@ def visage_triste(d, cx, cy, r, couleur, fond):
         d.ellipse((cx + sx * r * 0.38 - o, cy - r * 0.3 - o, cx + sx * r * 0.38 + o, cy - r * 0.3 + o), fill=fond)
     d.arc((cx - r * 0.5, cy + r * 0.2, cx + r * 0.5, cy + r * 0.9), 200, 340, fill=fond,
           width=max(3, int(r * 0.12)))
+
+
+def haut_parleur(d, cx, cy, volume, couleur):
+    """Haut-parleur avec 0 à 3 ondes selon le volume ; à 0, une croix rose."""
+    d.rectangle((cx - 30, cy - 10, cx - 18, cy + 10), fill=couleur)
+    d.polygon([(cx - 19, cy - 10), (cx - 2, cy - 24), (cx - 2, cy + 24), (cx - 19, cy + 10)], fill=couleur)
+    if volume <= 0:
+        for sx in (-1, 1):
+            d.line((cx + 8, cy + sx * 10, cx + 26, cy - sx * 10), fill=ROSE, width=6)
+        return
+    ondes = 1 if volume < 40 else 2 if volume < 75 else 3
+    for k in range(ondes):
+        r = 12 + k * 11
+        d.arc((cx - 2 - r, cy - r, cx - 2 + r, cy + r), -45, 45, fill=couleur, width=5)
 
 
 def lune(d, cx, cy, r):
