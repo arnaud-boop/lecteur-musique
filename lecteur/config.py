@@ -14,7 +14,8 @@ FICHIER = LOCAL / "lecteur.json"
 DEFAUT = {
     "nom_appareil": "Test Soloist",   # nom de Soloist dans la liste des appareils Spotify
     "soloist_ws": "127.0.0.1:9090",   # adresse de l'API WebSocket de Soloist
-    "volume": 30,                     # volume fixé par les parents (0 à 100)
+    "volume": 30,                     # volume de départ, avant son premier réglage (0 à 100)
+    "volume_max": 100,                # elle règle le volume de 0 à ce maximum (0 à 100)
     "playlists": [],                  # adresses spotify:playlist:... autorisées, dans l'ordre
     "dossier_musique": "",            # fichiers hors ligne ; vide = local/musique
 }
