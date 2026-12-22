@@ -37,7 +37,7 @@ A en haut à gauche, B en bas à gauche, X en haut à droite, Y en bas à droite
 - L'écran s'éteint après 20 s de musique, ou 5 min sans appui. Le premier appui le
   rallume seulement. Exception sur l'écran Lecture : un appui court sur A ou B rallume
   l'écran et change le volume tout de suite (maintenu 1 s, il rallume seulement).
-- Y maintenu 3 s : veille. En veille, Y maintenu 2 s : rallumage.
+- Y maintenu 3 s : veille. En veille, Y maintenu 2 s : rallumage (même titre, en pause).
 - X et Y maintenus 5 s : mode configuration.
 
 ## Volume
@@ -49,6 +49,26 @@ A en haut à gauche, B en bas à gauche, X en haut à droite, Y en bas à droite
 - Le même volume vaut pour Spotify et pour les fichiers. Le lecteur retient son
   dernier volume dans `local/volume.json`, et le retrouve au redémarrage. Avant son
   premier réglage, il part du réglage `volume` de `local/lecteur.json`.
+
+## Veille
+
+- Veille automatique après 30 min sans musique et sans aucun appui, ou après 2 h de
+  musique sans aucun appui (elle peut s'endormir avec une histoire en boucle). Tout appui
+  remet les deux durées à zéro, même s'il rallume seulement l'écran. Une pause ne compte
+  pas comme de la musique.
+- La veille automatique est la même que la veille manuelle (Y 3 s) : écran noir, son
+  arrêté (la position des longues histoires est gardée), Wi-Fi coupé. En veille, rien ne
+  joue, même une playlist lancée depuis le téléphone d'un parent.
+- Si des podcasts se téléchargent, le Wi-Fi est coupé à la fin du téléchargement, ou
+  après 30 min au plus. Le téléchargement est alors arrêté proprement et reprendra après
+  le réveil. En veille, aucune nouvelle vérification de podcast ne commence.
+- Au réveil, le Wi-Fi revient : les playlists Spotify restent grises jusqu'à la
+  connexion, les fichiers hors ligne marchent tout de suite.
+- Durées réglables dans `local/lecteur.json`, en minutes : `veille_sans_musique` (30),
+  `veille_avec_musique` (120) et `attente_podcasts` (30).
+- Sur le Mac, le Wi-Fi est simulé : celui du Mac n'est jamais touché. Le simulateur
+  affiche sous l'écran l'état de la veille et du Wi-Fi. La version du Pi viendra à
+  l'étape 6. L'arrêt complet n'est pas encore codé.
 
 ## Protections
 
@@ -118,6 +138,7 @@ Chaque podcast devient une playlist hors ligne, par exemple pour l'avion.
   (mpv sur le Pi, AVFoundation sur le Mac).
 - `lecteur/podcasts.py` : téléchargement automatique des podcasts.
 - `lecteur/reseau.py` : le lecteur a-t-il Internet ?
+- `lecteur/wifi.py` : Wi-Fi coupé en veille (simulé sur le Mac).
 - `lecteur/spotify_web.py` : connexion à l'API Web de Spotify (méthode PKCE,
   sans secret). Première connexion : `python3 lecteur/spotify_web.py`
 - `outils/essai_3a.py` : essais de l'étape 3a.
@@ -125,6 +146,10 @@ Chaque podcast devient une playlist hors ligne, par exemple pour l'avion.
   (étape 3g), sans Soloist, sans son et sans toucher au dossier `local/`.
 - `outils/essai_3h.py` : essais automatiques des podcasts (étape 3h), avec de faux flux
   sur un petit serveur local, sans Internet et sans toucher au dossier `local/`.
+- `outils/essai_3f.py` : essais automatiques de la veille (étape 3f), avec des durées
+  raccourcies.
+- `outils/essais_communs.py` : faux Soloist, faux lecteur de fichiers, faux serveur de
+  podcasts et lancement des groupes d'essais en même temps, pour les trois essais.
 
 ## Fichiers locaux (jamais dans Git)
 
@@ -133,7 +158,7 @@ Le dossier `local/` est ignoré par Git. Il contient :
 - `config.json` : `{"spotify_client_id": "..."}`
 - `spotify_token.json` : le jeton Spotify
 - `lecteur.json` : nom de Soloist, volume de départ, volume maximum, playlists autorisées,
-  podcasts
+  podcasts, durées de la veille
 - `volume.json` : le dernier volume qu'elle a choisi
 - `journal.jsonl` : les « j'aime », les « je n'aime pas » et les avis retirés (le
   dernier avis d'un titre compte)

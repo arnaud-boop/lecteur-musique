@@ -70,6 +70,10 @@ class PlusDePlace(Exception):
     pass
 
 
+class Interrompu(Exception):
+    """Téléchargement arrêté par le lecteur (veille) : ce n'est pas un échec."""
+
+
 # Lecture du flux
 
 def _propre(texte):
@@ -231,12 +235,33 @@ class Podcasts:
         self._echecs = {}                   # flux -> nombre d'échecs de suite
         self._prochaine = {}                # flux -> prochain essai après un échec
         self._arret = threading.Event()
+        self._suspendu = threading.Event()  # veille : aucune nouvelle vérification ne commence
+        self._interrompu = threading.Event()  # veille, après l'attente : arrêter le téléchargement
+        self.occupe = False                 # une vérification (lecture du flux, téléchargements) est en cours
 
     def demarrer(self):
         threading.Thread(target=self._boucle, name="podcasts", daemon=True).start()
 
     def arreter(self):
         self._arret.set()
+
+    # Veille du lecteur
+
+    def suspendre(self):
+        """Plus de nouvelle vérification ; celle en cours continue."""
+        self._suspendu.set()
+
+    def interrompre(self):
+        """Arrête proprement le téléchargement en cours : le fichier partiel est effacé, et
+        l'épisode sera téléchargé à la prochaine vérification après reprendre()."""
+        self._interrompu.set()
+
+    def reprendre(self):
+        self._interrompu.clear()
+        self._suspendu.clear()
+
+    def _stop(self):
+        return self._arret.is_set() or self._interrompu.is_set()
 
     def _boucle(self):
         while not self._arret.is_set():
@@ -254,7 +279,9 @@ class Podcasts:
         lus = 0
         for podcast in liste or []:
             flux, nom = (podcast, None) if isinstance(podcast, str) else (podcast.get("flux"), podcast.get("nom"))
-            if not flux or self._arret.is_set():
+            if self._arret.is_set() or self._suspendu.is_set():
+                break
+            if not flux:
                 continue
             if not self.en_ligne():
                 break
@@ -278,6 +305,13 @@ class Podcasts:
     def mettre_a_jour(self, flux, nom=None, n=20):
         """Lit le flux, télécharge les nouveaux épisodes et efface les anciens.
         Renvoie True si les fichiers ont changé."""
+        self.occupe = True
+        try:
+            return self._mettre_a_jour(flux, nom, n)
+        finally:
+            self.occupe = False
+
+    def _mettre_a_jour(self, flux, nom, n):
         maintenant = self.horloge()
         try:
             info = lire_flux(self._lire(flux, TAILLE_FLUX_MAX))
@@ -293,17 +327,24 @@ class Podcasts:
         self._nettoyer(dossier)
         change = self._pochette(dossier, manif, info["image"])
         presents = {g for g, ep in manif["episodes"].items() if (dossier / ep["fichier"]).is_file()}
-        complet, echecs_de_suite = True, 0
+        complet, interrompu, echecs_de_suite = True, False, 0
         for episode in choisir(info["episodes"], n, presents):
             if episode["guid"] in presents:
                 continue
-            if not self.en_ligne() or self._arret.is_set() or echecs_de_suite >= 2:
+            if self._stop():
+                complet, interrompu = False, True
+                break
+            if not self.en_ligne() or echecs_de_suite >= 2:
                 complet = False   # Internet coupé : on s'arrête, on réessaiera plus tard
                 break
             try:
                 self._episode(dossier, manif, episode)
                 change = True
                 echecs_de_suite = 0
+            except Interrompu:
+                print("Podcasts : téléchargement arrêté (veille), il reprendra plus tard", flush=True)
+                complet, interrompu = False, True
+                break
             except PlusDePlace:
                 print("Podcasts : plus assez de place, on garde ce qu'on a", flush=True)
                 complet = False
@@ -319,6 +360,10 @@ class Podcasts:
             self._echecs.pop(flux, None)
             self._prochaine.pop(flux, None)
             manif["prochaine"] = maintenant + VERIFIER
+        elif interrompu:
+            # Arrêté par la veille : on reprendra à la première vérification après le réveil.
+            self._prochaine.pop(flux, None)
+            manif["prochaine"] = maintenant
         else:
             manif["prochaine"] = self._prochaine[flux] = self._echec(flux, maintenant)
         manif["verifie"] = maintenant
@@ -392,16 +437,16 @@ class Podcasts:
                     raise PlusDePlace()
                 recu = 0
                 with open(partiel, "wb") as f:
-                    while not self._arret.is_set():
-                        bloc = r.read(BLOC)
+                    while not self._stop():
+                        bloc = r.read1(BLOC)   # ce qui est arrivé, sans attendre 256 Ko : l'arrêt est rapide
                         if not bloc:
                             break
                         f.write(bloc)
                         recu += len(bloc)
                     f.flush()
                     os.fsync(f.fileno())
-            if self._arret.is_set():
-                raise ValueError("arrêt demandé")
+            if self._stop():
+                raise Interrompu()
             if not recu or (attendu and recu != attendu):
                 raise ValueError(f"fichier incomplet ({recu} octets sur {attendu or '?'})")
             image = self._image(dossier, episode["image"])

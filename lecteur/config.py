@@ -20,6 +20,9 @@ DEFAUT = {
     "dossier_musique": "",            # fichiers hors ligne ; vide = local/musique
     "podcasts": [],                   # adresses des flux RSS des podcasts à télécharger
     "episodes_par_podcast": 20,       # nombre d'épisodes gardés pour chaque podcast
+    "veille_sans_musique": 30,        # minutes sans musique ni appui avant la veille automatique
+    "veille_avec_musique": 120,       # minutes de musique sans appui avant la veille automatique
+    "attente_podcasts": 30,           # en veille, minutes d'attente des podcasts avant de couper le Wi-Fi
 }
 
 

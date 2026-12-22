@@ -18,6 +18,9 @@ Y en bas à droite.
 - Volume : elle le règle elle-même, de 0 au volume maximum des parents (100 % par
   défaut). Le même volume vaut pour Spotify et pour les fichiers.
 - Y maintenu 3 s : veille. En veille, Y maintenu 2 s : rallumage.
+- Veille automatique : 30 min sans musique ni appui, ou 2 h de musique sans appui
+  (durées réglables). En veille : écran noir, son arrêté, Wi-Fi coupé (après la fin des
+  téléchargements de podcasts, 30 min au plus).
 - X et Y maintenus 5 s : mode configuration.
 
 Deux sources de musique :
@@ -38,6 +41,7 @@ from .bibliotheque import Bibliotheque, charger_locales
 from .joueur_local import creer_joueur
 from .podcasts import Podcasts
 from .soloist import Soloist
+from .wifi import creer_wifi
 
 # Durées, en secondes
 APPUI_LONG = 1.0          # écran Lecture : titre précédent ou suivant ; liste des titres : j'aime
@@ -61,6 +65,12 @@ DUREES_SUPERPOSITION = {"coeur": DUREE_COEUR, "coeur_retire": DUREE_COEUR,
                         "volume": DUREE_VOLUME}
 RECHARGER_PLAYLISTS = 600.0
 VERIFIER_INTERNET = 30.0
+ARRET_PODCASTS = 60.0     # en veille, après l'attente maximale : temps laissé au téléchargement pour s'arrêter
+PAUSE_EN_VEILLE = 1.0     # en veille, on redemande la pause à Soloist au plus une fois par seconde
+# Veille automatique, en minutes (réglables dans local/lecteur.json)
+VEILLE_SANS_MUSIQUE = 30
+VEILLE_AVEC_MUSIQUE = 120
+ATTENTE_PODCASTS = 30     # en veille, attente maximale de la fin des téléchargements avant de couper le Wi-Fi
 SUIVI_LOCAL = 0.5         # on lit la position du fichier en cours toutes les 0,5 s
 REPRISE_MIN = 360.0       # on retient la position des fichiers de plus de 6 min (histoires)
 REPRISE_RECUL = 5.0       # à la reprise, on recule de 5 s pour retrouver le fil
@@ -69,10 +79,12 @@ IMAGES_PAR_SECONDE = 8
 
 
 class Lecteur:
-    def __init__(self, sortie, cfg=None):
+    def __init__(self, sortie, cfg=None, wifi=None):
         self.cfg = cfg or config.charger()
         self.sortie = sortie
+        self.wifi = wifi or creer_wifi()
         self.q = queue.Queue()
+        self._fin = threading.Event()
         self.taches = ThreadPoolExecutor(max_workers=2, thread_name_prefix="tache")
         self.biblio = Bibliotheque(lambda: self.q.put(("redessiner",)))
         self.journal = config.LOCAL / "journal.jsonl"
@@ -82,6 +94,9 @@ class Lecteur:
         self.ecran = "chargement"
         self.allume = True
         self.dernier_appui = time.monotonic()
+        self.derniere_musique = time.monotonic()  # dernier moment où la musique jouait (veille automatique)
+        self.wifi_attente = None    # en veille : échéance de l'attente des podcasts avant de couper le Wi-Fi
+        self.derniere_pause_veille = 0.0
         self.playlists = []
         self.sel_playlist = 0
         self.ouverte = 0
@@ -148,6 +163,11 @@ class Lecteur:
         threading.Thread(target=self._boucle, name="lecteur", daemon=True).start()
         self.podcasts.demarrer()
 
+    def arreter(self):
+        """Arrête la boucle et le fil des podcasts (fin d'un essai automatique)."""
+        self._fin.set()
+        self.podcasts.arreter()
+
     def evenement_bouton(self, nom, appuye):
         self.q.put(("bouton", nom, appuye, time.monotonic()))
 
@@ -183,12 +203,22 @@ class Lecteur:
             "local": self.local,
             "en_cours": en_cours,
             "volume": self.volume,
+            "veille": self.ecran == "veille",
+            "wifi": self._etat_wifi(),
+            "podcasts_en_cours": self.podcasts.occupe,
         }
+
+    def _etat_wifi(self):
+        if not self.wifi.allume:
+            return "coupé"
+        if self.wifi_attente is not None:
+            return "en attente des podcasts"
+        return "allumé" if self.wifi.connecte() else "connexion"
 
     # Boucle principale : tout l'état est modifié ici, dans un seul fil
 
     def _boucle(self):
-        while True:
+        while not self._fin.is_set():
             try:
                 ev = self.q.get(timeout=0.05)
             except queue.Empty:
@@ -200,7 +230,9 @@ class Lecteur:
                 if maintenant >= self.prochain_chargement:
                     self.prochain_chargement = maintenant + RECHARGER_PLAYLISTS
                     self.taches.submit(self._charger_playlists)
-                if maintenant >= self.prochaine_verification:
+                # Wi-Fi coupé (veille) ou pas encore reconnecté : inutile de chercher Internet.
+                # Au réveil, on regarde dès que le Wi-Fi est revenu.
+                if maintenant >= self.prochaine_verification and self.wifi.connecte():
                     self.prochaine_verification = maintenant + VERIFIER_INTERNET
                     self.taches.submit(lambda: self.q.put(("reseau", reseau.internet_disponible())))
                 self._tick(maintenant)
@@ -279,7 +311,9 @@ class Lecteur:
     # Internet
 
     def _hors_ligne(self):
-        return self.hors_ligne_force or not self.en_ligne
+        """Sans Internet : coupure simulée, échec de la dernière vérification, ou Wi-Fi coupé
+        (veille) ou pas encore reconnecté (juste après le réveil)."""
+        return self.hors_ligne_force or not self.en_ligne or not self.wifi.connecte()
 
     def _disponible(self, playlist):
         """Les fichiers du lecteur sont toujours disponibles ; Spotify demande Internet, et
@@ -348,8 +382,10 @@ class Lecteur:
             return
         else:
             return
+        # En veille, le Wi-Fi est coupé exprès : ce n'est pas une coupure d'Internet, on ne
+        # change ni l'écran ni la playlist du réveil.
         if (avant == "playing" and self.etat.get("status") != "playing" and self.source == "spotify"
-                and self._hors_ligne() and not self.pause_demandee):
+                and self._hors_ligne() and not self.pause_demandee and self.ecran != "veille"):
             self._basculer_hors_ligne()
         self._proteger()
 
@@ -362,10 +398,19 @@ class Lecteur:
         self.spotify_connecte = connecte
 
     def _proteger(self):
-        """Seulement les playlists autorisées, au volume qu'elle a choisi."""
+        """Seulement les playlists autorisées, au volume qu'elle a choisi. En veille, rien."""
         if not self.etat.get("is_active"):
             return
         maintenant = time.monotonic()
+        if self.ecran == "veille":
+            # En veille, rien ne joue : ni sa playlist lancée depuis le téléphone d'un parent,
+            # ni un autre contenu. On met en pause, sans jamais relancer sa musique.
+            if self.etat.get("status") == "playing" and maintenant - self.derniere_pause_veille > PAUSE_EN_VEILLE:
+                print("En veille : Spotify a démarré -> pause", flush=True)
+                self.derniere_pause_veille = maintenant
+                self.pause_demandee = True
+                self.soloist.commande("pause")
+            return
         if maintenant > self.silence_jusqua:
             # Un autre appareil (le téléphone d'un parent) a changé le volume : on remet le sien.
             volume = self.etat.get("volume")
@@ -476,6 +521,11 @@ class Lecteur:
         if self.local and self.local["joue"] and self.joueur:
             self.joueur.pause()
             self.local["joue"] = False
+            # Position exacte au moment de la pause (celle du suivi peut avoir 0,5 s de retard),
+            # pour qu'une longue histoire reprenne au bon endroit.
+            etat = self.joueur.etat()
+            if etat and etat.get("position") is not None:
+                self.local["position"] = etat["position"]
             self._sauver_position(forcer=True)
 
     def _basculer_pause_locale(self):
@@ -633,6 +683,9 @@ class Lecteur:
             if t - self.dernier_appui > delai:
                 self.allume = False
                 self._sale = True
+
+        self._veille_automatique(t)
+        self._wifi_en_veille(t)
 
         # Fin du cœur, du visage triste et de la barre de volume
         if self.superposition and self.superposition[0] in DUREES_SUPERPOSITION:
@@ -802,7 +855,8 @@ class Lecteur:
         self._sale = True
         if not positif and joue and not retire:
             def suivant():
-                if self._titre_en_cours() == uri:   # elle n'a pas changé de titre entre-temps
+                # Elle n'a pas changé de titre entre-temps, et le lecteur n'est pas en veille.
+                if self._titre_en_cours() == uri and self.ecran != "veille":
                     self.suivi_selection = (uri, contexte, time.monotonic() + SUIVI_SELECTION)
                     self._sauter(1)
             threading.Timer(1.2, lambda: self.q.put(("appel", suivant))).start()
@@ -832,7 +886,33 @@ class Lecteur:
             self.sel_titre = idx
             self._sale = True
 
+    # Veille
+
+    def _minutes(self, cle, defaut):
+        """Durée réglée dans local/lecteur.json, en minutes ; renvoyée en secondes."""
+        try:
+            return max(0.0, float(self.cfg.get(cle, defaut))) * 60
+        except (TypeError, ValueError):
+            return defaut * 60
+
+    def _veille_automatique(self, t):
+        """30 min sans musique ni appui, ou 2 h de musique sans appui : veille.
+        Tout appui remet les durées à zéro ; une pause ne compte pas comme de la musique."""
+        if self.ecran == "veille" or self.appuis:
+            return
+        if self._joue():
+            self.derniere_musique = t
+            if t - self.dernier_appui >= self._minutes("veille_avec_musique", VEILLE_AVEC_MUSIQUE):
+                print("Veille automatique : musique sans appui depuis longtemps", flush=True)
+                self._mettre_en_veille()
+        elif t - max(self.dernier_appui, self.derniere_musique) >= \
+                self._minutes("veille_sans_musique", VEILLE_SANS_MUSIQUE):
+            print("Veille automatique : ni musique ni appui depuis longtemps", flush=True)
+            self._mettre_en_veille()
+
     def _mettre_en_veille(self):
+        """Veille, manuelle (Y 3 s) ou automatique : écran noir, son arrêté (la position des
+        longues histoires est gardée), Wi-Fi coupé après les téléchargements en cours."""
         self.superposition = None
         self._pause_locale()
         if self.etat.get("is_active") and self.etat.get("status") == "playing":
@@ -841,6 +921,25 @@ class Lecteur:
         self.ecran = "veille"
         self.allume = False
         self._sale = True
+        self.podcasts.suspendre()   # aucune nouvelle vérification de podcast en veille
+        self.wifi_attente = time.monotonic() + self._minutes("attente_podcasts", ATTENTE_PODCASTS)
+        self._wifi_en_veille(time.monotonic())
+
+    def _wifi_en_veille(self, t):
+        """En veille : le Wi-Fi est coupé quand aucun podcast ne se télécharge. Après
+        l'attente maximale, le téléchargement est arrêté proprement (il reprendra après le
+        réveil), puis le Wi-Fi est coupé."""
+        if self.ecran != "veille" or self.wifi_attente is None:
+            return
+        if self.podcasts.occupe:
+            if t < self.wifi_attente:
+                return
+            self.podcasts.interrompre()
+            if t < self.wifi_attente + ARRET_PODCASTS:
+                return
+        self.wifi_attente = None
+        self.wifi.couper()
+        self._sale = True
 
     def _reveiller(self):
         self.superposition = None
@@ -848,6 +947,13 @@ class Lecteur:
         self.dernier_appui = time.monotonic()
         self.ecran = "lecture" if self._peut_revenir() else "playlists"
         self._sale = True
+        # Réveil pendant l'attente : le Wi-Fi n'est pas coupé. Sinon, on le rallume : les
+        # playlists Spotify restent grises jusqu'à la connexion, les fichiers marchent tout de suite.
+        self.wifi_attente = None
+        if not self.wifi.allume:
+            self.wifi.rallumer()
+            self.prochaine_verification = 0.0   # on vérifie Internet dès que le Wi-Fi est revenu
+        self.podcasts.reprendre()
 
     def _proteges(self):
         """Appelé par le fil des podcasts avant d'effacer : les titres à ne jamais effacer

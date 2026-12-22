@@ -1,187 +1,28 @@
 """Étape 3h : essais automatiques des podcasts téléchargés.
 
-Tout se passe sur le Mac, sans Internet :
+Tout se passe sur le Mac, sans Internet (voir essais_communs.py) :
 - un petit serveur local sert de faux flux RSS, de faux épisodes et de fausses images ;
-- chaque essai a son dossier temporaire, effacé à la fin ;
-- l'essai avec le lecteur utilise le faux Soloist et le faux lecteur de fichiers de
-  essai_3g.py, et un dossier local/ temporaire.
-Rien n'est lu ni écrit dans le vrai dossier local/. Les essais indépendants tournent en
-même temps.
+- chaque groupe d'essais a son dossier temporaire, effacé à la fin ;
+- l'essai avec le lecteur utilise le faux Soloist, le faux lecteur de fichiers et un
+  dossier local/ temporaire.
+Rien n'est lu ni écrit dans le vrai dossier local/. Les groupes tournent en même temps.
 
-Usage : python3 outils/essai_3h.py   (Python avec Pillow, environ 1 min)
+Usage : python3 outils/essai_3h.py   (Python avec Pillow, environ 15 s)
 Option : --bavard affiche les messages du fil des podcasts.
 """
 import argparse
-import io
 import json
-import os
 import sys
-import tempfile
 import threading
 import time
-import traceback
-from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timedelta, timezone
-from email.utils import format_datetime
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from xml.sax.saxutils import escape, quoteattr
 
 from PIL import Image
 
-OUTILS = Path(__file__).resolve().parent
-sys.path.insert(0, str(OUTILS.parent))
-sys.path.insert(0, str(OUTILS))
-from lecteur import app, config, podcasts  # noqa: E402
-from lecteur.bibliotheque import charger_locales  # noqa: E402
-import essai_3g  # noqa: E402  (faux Soloist, faux lecteur de fichiers)
+import essais_communs as communs
+from essais_communs import HEURE, FauxPodcast, attendre, podcasts
 
-DEBUT = datetime(2026, 1, 1, 8, 0, tzinfo=timezone.utc)
-HEURE = 3600
-
-
-# Faux serveur
-
-class Serveur:
-    """Petit serveur HTTP local. routes : chemin -> {"corps", "type", "lent", "coupure",
-    "redirection"}. Il note chaque requête (chemin, User-Agent)."""
-
-    def __init__(self):
-        self.routes, self.requetes, self.verrou = {}, [], threading.Lock()
-        serveur = self
-
-        class Requete(BaseHTTPRequestHandler):
-            def log_message(self, *args):
-                pass
-
-            def do_GET(self):
-                chemin = self.path.split("?", 1)[0]
-                with serveur.verrou:
-                    serveur.requetes.append((chemin, self.headers.get("User-Agent")))
-                    route = serveur.routes.get(chemin)
-                if route is None:
-                    self.send_error(404)
-                    return
-                if "redirection" in route:
-                    self.send_response(301)
-                    self.send_header("Location", route["redirection"])
-                    self.send_header("Content-Length", "0")
-                    self.end_headers()
-                    return
-                corps = route["corps"]
-                self.send_response(200)
-                self.send_header("Content-Type", route.get("type", "application/octet-stream"))
-                self.send_header("Content-Length", str(len(corps)))
-                self.end_headers()
-                envoi = corps[:route["coupure"]] if route.get("coupure") is not None else corps
-                morceaux = 20 if route.get("lent") else 1
-                pas = max(1, -(-len(envoi) // morceaux))
-                try:
-                    for i in range(0, len(envoi), pas):
-                        self.wfile.write(envoi[i:i + pas])
-                        self.wfile.flush()
-                        if route.get("lent"):
-                            time.sleep(route["lent"] / morceaux)
-                except OSError:
-                    pass
-                self.close_connection = True
-
-        self.http = ThreadingHTTPServer(("127.0.0.1", 0), Requete)
-        self.http.daemon_threads = True
-        threading.Thread(target=self.http.serve_forever, daemon=True).start()
-        self.base = f"http://127.0.0.1:{self.http.server_port}"
-
-    def route(self, chemin, **route):
-        with self.verrou:
-            self.routes[chemin] = route
-
-    def compte(self, chemin):
-        with self.verrou:
-            return sum(1 for c, _ in self.requetes if c == chemin)
-
-
-SERVEUR = None
-
-
-def image_png(couleur, cote=600):
-    tampon = io.BytesIO()
-    Image.new("RGB", (cote, cote), couleur).save(tampon, "PNG")
-    return tampon.getvalue()
-
-
-class FauxPodcast:
-    """Un faux podcast sur le serveur : son flux, ses épisodes, leurs images."""
-
-    def __init__(self, prefixe, titre="Histoires essai"):
-        self.prefixe, self.titre, self.episodes = prefixe, titre, []
-        self.chemin_flux = f"/{prefixe}/flux.xml"
-        self.url = SERVEUR.base + self.chemin_flux
-        SERVEUR.route(f"/{prefixe}/podcast.png", corps=image_png((40, 90, 200)), type="image/png")
-
-    def ajouter(self, k, titre=None, jours=None, duree="00:10:00", taille=40000, image_unique=False, **route):
-        ep = {"k": k, "titre": f"Histoire {k}" if titre is None else titre, "guid": f"{self.prefixe}-{k}",
-              "date": DEBUT + timedelta(days=k if jours is None else jours), "duree": duree,
-              "chemin": f"/{self.prefixe}/ep{k}.mp3",
-              "image": f"/{self.prefixe}/img-{k}.png" if image_unique else f"/{self.prefixe}/img{k % 3}.png",
-              "corps": os.urandom(taille)}
-        SERVEUR.route(ep["chemin"], corps=ep["corps"], type="audio/mpeg", **route)
-        SERVEUR.route(ep["image"], corps=image_png((k * 30 % 255, 120, 60)), type="image/png")
-        self.episodes.append(ep)
-        return ep
-
-    def publier(self, corps=None):
-        if corps is None:
-            items = "".join(
-                f"<item><title>{escape(e['titre'])}</title><guid>{e['guid']}</guid>"
-                f"<pubDate>{format_datetime(e['date'])}</pubDate>"
-                f"<itunes:duration>{e['duree']}</itunes:duration>"
-                f"<enclosure url={quoteattr(SERVEUR.base + e['chemin'])} length=\"{len(e['corps'])}\" "
-                f"type=\"audio/mpeg\"/><itunes:image href={quoteattr(SERVEUR.base + e['image'])}/></item>"
-                for e in reversed(self.episodes))
-            corps = (f'<?xml version="1.0" encoding="UTF-8"?><rss version="2.0" '
-                     f'xmlns:itunes="http://www.itunes.com/dtds/podcast-1.0.dtd"><channel>'
-                     f"<title>{escape(self.titre)}</title>"
-                     f"<itunes:image href={quoteattr(SERVEUR.base + '/' + self.prefixe + '/podcast.png')}/>"
-                     f"{items}</channel></rss>").encode()
-        SERVEUR.route(self.chemin_flux, corps=corps, type="application/rss+xml")
-
-
-class Horloge:
-    def __init__(self):
-        self.t = DEBUT.timestamp() + 400 * 86400
-
-    def __call__(self):
-        return self.t
-
-
-# Petites aides
-
-class Essai:
-    """Un groupe d'essais indépendant : ses vérifications et son dossier temporaire."""
-
-    def __init__(self, nom):
-        self.nom, self.resultats = nom, []
-        self._tmp = tempfile.TemporaryDirectory()
-        self.musique = Path(self._tmp.name) / "musique"
-        self.musique.mkdir()
-        self.proteges = set()
-        self.place = 10 ** 12
-        self.horloge = Horloge()
-        self.en_ligne = True
-
-    def podcasts(self):
-        return podcasts.Podcasts(self.musique, lambda: ([], 20), en_ligne=lambda: self.en_ligne,
-                                 proteges=lambda: set(self.proteges), horloge=self.horloge,
-                                 place_libre=lambda dossier: self.place)
-
-    def verifier(self, nom, condition, detail=""):
-        self.resultats.append((nom, bool(condition), detail))
-
-    def liste(self):
-        return charger_locales(self.musique)
-
-    def fermer(self):
-        self._tmp.cleanup()
+SERVEUR = None      # le faux serveur de podcasts (communs.serveur())
 
 
 def dossier_de(essai, flux):
@@ -468,27 +309,16 @@ def essai_lecteur(e):
     for k in range(3, 6):
         p.ajouter(k)
     p.publier()
-    tmp = Path(e.musique).parent
-    config.LOCAL = tmp / "local"
-    config.CACHE = config.LOCAL / "cache"
-    config.FICHIER = config.LOCAL / "lecteur.json"
-    config.CACHE.mkdir(parents=True)
-    app.Soloist = essai_3g.FauxSoloist
-    app.creer_joueur = essai_3g.FauxJoueur
-    app.reseau.internet_disponible = lambda delai=3.0: True
-    cfg = {"nom_appareil": "Essai", "soloist_ws": "127.0.0.1:1", "volume": 30, "volume_max": 100,
-           "playlists": [], "dossier_musique": str(e.musique), "podcasts": [p.url], "episodes_par_podcast": 3}
-    L = essai_3g.L = app.Lecteur(essai_3g.Sortie(), cfg)
-    L.biblio.image = lambda url, taille: None
-    L.podcasts.horloge = e.horloge
-    L.podcasts.demarrer = lambda: None                # l'essai fait lui-même les vérifications
-    L.demarrer()
-    essai_3g.attendre(lambda: L.ecran == "playlists", 5)
+
+    def avant_demarrage(L):
+        L.podcasts.horloge = e.horloge
+        L.podcasts.demarrer = lambda: None            # l'essai fait lui-même les vérifications
+    L = e.lecteur(e.cfg(playlists=[], podcasts=[p.url], episodes_par_podcast=3), avant_demarrage=avant_demarrage)
     L.podcasts.verifier()
-    essai_3g.attendre(lambda: L.playlists and len(L.playlists[0]["titres"]) == 3, 3)
+    attendre(lambda: L.playlists and len(L.playlists[0]["titres"]) == 3, 3)
     e.verifier("Lecteur : la playlist du podcast apparaît après le téléchargement",
                L.playlists and noms(L.playlists[0]) == ["Histoire 5", "Histoire 4", "Histoire 3"])
-    appui = essai_3g.appui
+    appui = e.appui
     appui("X")                                        # ouvre la playlist
     appui("A")                                        # sélection sur Histoire 3 (boucle)
     appui("A", duree=1.3)                             # cœur sur Histoire 3
@@ -512,13 +342,13 @@ def essai_lecteur(e):
         time.sleep(0.05)
         t0 = time.monotonic()
         L.evenement_bouton(nom, False)
-        essai_3g.attendre(lambda: L.sel_titre != avant, 2)
+        attendre(lambda: L.sel_titre != avant, 2)
         delais.append(time.monotonic() - t0)
         time.sleep(0.2)
     pendant = noms(L.playlists[0])
     sel_uri = L.playlists[0]["titres"][L.sel_titre]["uri"]
     fil.join()
-    essai_3g.attendre(lambda: len(L.playlists[0]["titres"]) == 4, 3)
+    attendre(lambda: len(L.playlists[0]["titres"]) == 4, 3)
     e.verifier("Lecteur : pendant le téléchargement, les boutons répondent en moins de 0.3 s",
                max(delais) < 0.3, f"{max(delais) * 1000:.0f} ms au plus")
     e.verifier("Lecteur : l'épisode incomplet n'apparaît pas pendant le téléchargement",
@@ -535,7 +365,7 @@ def essai_lecteur(e):
     appui("Y")                                        # écran Lecture, Histoire 4 continue
     appui("X")                                        # pause : Histoire 4 reste l'épisode en cours
     L.podcasts.verifier()
-    essai_3g.attendre(lambda: len(L.playlists[0]["titres"]) == 5, 3)
+    attendre(lambda: len(L.playlists[0]["titres"]) == 5, 3)
     e.verifier("Lecteur : l'épisode en cours (en pause) n'est pas effacé",
                noms(L.playlists[0]) == ["Histoire 7", "Histoire 6", "Histoire 5", "Histoire 4", "Histoire 3"])
     appui("Y")                                        # liste
@@ -546,21 +376,14 @@ def essai_lecteur(e):
     appui("X", apres=0.5)                             # joue Histoire 7
     e.horloge.t += 7 * HEURE
     L.podcasts.verifier()
-    essai_3g.attendre(lambda: len(L.playlists[0]["titres"]) == 4, 3)
+    attendre(lambda: len(L.playlists[0]["titres"]) == 4, 3)
     e.verifier("Lecteur : quand elle écoute un autre épisode, l'ancien est effacé (le cœur reste)",
                noms(L.playlists[0]) == ["Histoire 7", "Histoire 6", "Histoire 5", "Histoire 3"]
                and L.resume()["en_cours"]["nom"] == "Histoire 7")
 
 
-def lancer(fonction):
-    e = Essai(fonction.__name__.replace("essai_", ""))
-    try:
-        fonction(e)
-    except Exception:
-        e.resultats.append((f"{e.nom} : erreur dans l'essai", False, traceback.format_exc(limit=3)))
-    finally:
-        e.fermer()
-    return e
+GROUPES = [essai_lecteur, essai_regles, essai_effacement, essai_parents, essai_coupure, essai_lent,
+           essai_flux_illisible, essai_place, essai_redirection, essai_frequence]
 
 
 def main():
@@ -568,28 +391,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--bavard", action="store_true", help="afficher les messages des podcasts")
     args = parser.parse_args()
-    if not args.bavard:
-        podcasts.print = app.print = lambda *a, **k: None
-    erreurs = []
-    app.traceback.print_exc = lambda: erreurs.append(repr(sys.exc_info()[1]))
-    SERVEUR = Serveur()
-    debut = time.monotonic()
-    essais = [essai_lecteur, essai_regles, essai_effacement, essai_parents, essai_coupure, essai_lent,
-              essai_flux_illisible, essai_place, essai_redirection, essai_frequence]
-    with ThreadPoolExecutor(max_workers=len(essais)) as pool:
-        termines = list(pool.map(lancer, essais))
-    total = ok = 0
-    for e in termines:
-        print(f"\n-- {e.nom}")
-        for nom, reussi, detail in e.resultats:
-            total += 1
-            ok += reussi
-            print(("OK     " if reussi else "ECHEC  ") + nom + (f"  ({detail})" if detail and not reussi else ""))
-    total += 1
-    ok += not erreurs
-    print(("\nOK     " if not erreurs else "\nECHEC  ") + f"Aucune erreur dans le lecteur ({len(erreurs)})")
-    print(f"\nRésultat : {ok} sur {total} réussis ({time.monotonic() - debut:.0f} s)")
-    sys.exit(0 if ok == total else 1)
+    communs.preparer(args.bavard)
+    SERVEUR = communs.serveur()
+    sys.exit(communs.lancer(GROUPES))
 
 
 if __name__ == "__main__":

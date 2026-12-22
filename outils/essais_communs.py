@@ -1,0 +1,497 @@
+"""Outils communs aux essais automatiques (essai_3g.py, essai_3h.py, essai_3f.py).
+
+- FauxSoloist : remplace Soloist, sans réseau, avec les mêmes messages ;
+- FauxJoueur : lecteur de fichiers sans son ;
+- Groupe : un groupe d'essais indépendant, avec son dossier temporaire (local/ et musique/)
+  et, si besoin, son lecteur ;
+- Serveur et FauxPodcast : petit serveur local de faux podcasts ;
+- lancer() : lance les groupes en même temps, puis affiche les résultats dans l'ordre.
+Rien n'est lu ni écrit dans le vrai dossier local/, et rien ne passe par Internet.
+"""
+import io
+import json
+import os
+import sys
+import tempfile
+import threading
+import time
+import traceback
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
+from email.utils import format_datetime
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from xml.sax.saxutils import escape, quoteattr
+
+from PIL import Image
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from lecteur import app, config, podcasts, wifi  # noqa: E402
+from lecteur.bibliotheque import charger_locales  # noqa: E402
+
+SPOTIFY = "spotify:playlist:essai"
+TITRES_SPOTIFY = [f"spotify:track:essai{k}" for k in range(1, 5)]
+DOSSIERS = ["Fichiers 1", "Fichiers 2", "Fichiers 3"]
+FICHIERS = ["01 - Premier.m4a", "02 - Deuxième.m4a", "03 - Troisième.m4a"]
+DEBUT = datetime(2026, 1, 1, 8, 0, tzinfo=timezone.utc)
+HEURE = 3600
+
+ERREURS = []                    # erreurs attrapées dans les boucles des lecteurs
+_creation = threading.Lock()    # config.LOCAL est commun : on crée un lecteur à la fois
+
+
+# Faux Soloist, faux lecteur de fichiers, fausse sortie
+
+class FauxSoloist:
+    """Remplace lecteur.soloist.Soloist : pas de réseau, mêmes messages que le vrai."""
+
+    def __init__(self, adresse, sur_evenement):
+        self.sur_evenement = sur_evenement
+        self.commandes = []
+        self.connecte = True
+        self.volume = 30
+        self.status = "paused"
+        self.contexte = None
+        self.index = 0
+        threading.Timer(0.05, self._connexion).start()
+
+    def _item(self):
+        return {"uri": TITRES_SPOTIFY[self.index],
+                "decorations": {"identity": {"name": f"Titre {self.index + 1}"},
+                                "playback": {"duration_ms": 200000}}}
+
+    def _etat(self):
+        ev = {"type": "playback_state", "status": self.status, "volume": self.volume,
+              "is_active": True, "options": {"shuffle": False, "repeat": "context"},
+              "position": {"position_ms": 0}}
+        if self.contexte:
+            ev["context"] = {"uri": self.contexte}
+            ev["item"] = self._item()
+        return ev
+
+    def _connexion(self):
+        self.sur_evenement({"type": "_connecte"})
+        self.sur_evenement({"type": "auth_state", "logged_in": True})
+        self.sur_evenement(self._etat())
+
+    def commande(self, nom, **champs):
+        self.commandes.append((nom, champs))
+        threading.Timer(0.05, self._repondre, (nom, champs)).start()
+        return True
+
+    def _repondre(self, nom, champs):
+        if nom == "set_volume":
+            self.volume = champs["volume"]
+            self.sur_evenement({"type": "volume_changed", "volume": self.volume})
+        elif nom in ("pause", "play"):
+            self.status = "paused" if nom == "pause" else "playing"
+            self.sur_evenement({"type": "playback_changed", "status": self.status})
+        elif nom in ("skip_next", "skip_prev"):
+            self.index = (self.index + (1 if nom == "skip_next" else -1)) % len(TITRES_SPOTIFY)
+            self.sur_evenement({"type": "track_changed", "item": self._item()})
+        elif nom == "activate":
+            self.sur_evenement({"type": "device_changed", "is_active": True})
+
+    def demarrer(self, contexte, titre_uri):
+        """Appelé par la fausse API Web : la playlist démarre au titre demandé."""
+        self.contexte = contexte
+        self.index = TITRES_SPOTIFY.index(titre_uri) if titre_uri in TITRES_SPOTIFY else 0
+        self.status = "playing"
+        self.sur_evenement(self._etat())
+
+    def volume_change_ailleurs(self, volume):
+        """Le téléphone d'un parent change le volume de Soloist."""
+        self.volume = volume
+        self.sur_evenement({"type": "volume_changed", "volume": volume})
+
+    def jouer_ailleurs(self, contexte, index=0):
+        """Le téléphone d'un parent lance une playlist sur le lecteur."""
+        self.contexte, self.index, self.status = contexte, index, "playing"
+        self.sur_evenement(self._etat())
+
+    def pause_ailleurs(self):
+        """Spotify s'arrête sans que le lecteur l'ait demandé (téléphone, coupure)."""
+        self.status = "paused"
+        self.sur_evenement({"type": "playback_changed", "status": "paused"})
+
+
+class FauxJoueur:
+    """Lecteur de fichiers sans son : la position avance avec l'horloge."""
+    DUREE = 600.0
+
+    def __init__(self):
+        self.chemin, self.position, self.debut, self.joue, self.niveau = None, 0.0, 0.0, False, None
+
+    def _position(self):
+        return self.position + (time.monotonic() - self.debut if self.joue else 0.0)
+
+    def ouvrir(self, chemin, position=0.0, volume=1.0):
+        self.chemin, self.position, self.joue, self.niveau = chemin, position, False, volume
+        return self.DUREE
+
+    def jouer(self):
+        if not self.joue:
+            self.debut, self.joue = time.monotonic(), True
+
+    def pause(self):
+        self.position, self.joue = self._position(), False
+
+    def arreter(self):
+        self.pause()
+
+    def aller(self, position):
+        self.position, self.debut = position, time.monotonic()
+
+    def volume(self, v):
+        self.niveau = v
+
+    def etat(self):
+        return {"position": self._position(), "duree": self.DUREE, "joue": self.joue}
+
+
+class Sortie:
+    def __init__(self):
+        self.image, self.allume = None, None
+
+    def afficher(self, image, allume):
+        self.image, self.allume = image, allume
+
+
+def playlist_spotify(uri):
+    return {"uri": uri, "nom": "Spotify (essai)", "image": None, "titres": [
+        {"uri": u, "nom": f"Titre {k + 1}", "artistes": "Essai", "image": None, "vignette": None,
+         "duree_ms": 200000, "jouable": True} for k, u in enumerate(TITRES_SPOTIFY)]}
+
+
+def preparer(bavard=False):
+    """Le faux Soloist, le faux lecteur de fichiers, Internet toujours là (sauf Wi-Fi coupé)."""
+    app.Soloist = FauxSoloist
+    app.creer_joueur = FauxJoueur
+    app.reseau.internet_disponible = lambda delai=3.0: True
+    app.traceback.print_exc = lambda: ERREURS.append(repr(sys.exc_info()[1]))
+    if not bavard:
+        app.print = podcasts.print = wifi.print = lambda *a, **k: None
+
+
+def attendre(condition, delai=3.0):
+    fin = time.monotonic() + delai
+    while time.monotonic() < fin:
+        if condition():
+            return True
+        time.sleep(0.02)
+    return bool(condition())
+
+
+# Groupe d'essais
+
+class Horloge:
+    """Horloge réglable pour le fil des podcasts."""
+
+    def __init__(self):
+        self.t = DEBUT.timestamp() + 400 * 86400
+
+    def __call__(self):
+        return self.t
+
+
+class Groupe:
+    """Un groupe d'essais indépendant : son dossier temporaire, ses vérifications et, si
+    besoin, son lecteur (self.L)."""
+
+    def __init__(self, nom, images=None):
+        self.nom, self.resultats, self.images = nom, [], images
+        self._tmp = tempfile.TemporaryDirectory()
+        racine = Path(self._tmp.name)
+        self.local, self.musique = racine / "local", racine / "musique"
+        (self.local / "cache").mkdir(parents=True)
+        self.musique.mkdir()
+        self.L, self._lecteurs = None, []
+        # Pour les essais des podcasts sans lecteur
+        self.proteges, self.place, self.horloge, self.en_ligne = set(), 10 ** 12, Horloge(), True
+
+    # Vérifications
+
+    def verifier(self, nom, condition, detail=""):
+        self.resultats.append((nom, bool(condition), detail))
+
+    # Musique et lecteur
+
+    def creer_musique(self, dossiers=DOSSIERS, fichiers=FICHIERS):
+        for dossier in dossiers:
+            (self.musique / dossier).mkdir(parents=True, exist_ok=True)
+            for fichier in fichiers:
+                (self.musique / dossier / fichier).touch()
+
+    def cfg(self, **plus):
+        cfg = {"nom_appareil": "Essai", "soloist_ws": "127.0.0.1:1", "volume": 30, "volume_max": 100,
+               "playlists": [SPOTIFY], "dossier_musique": str(self.musique), "podcasts": []}
+        cfg.update(plus)
+        return cfg
+
+    def lecteur(self, cfg=None, wifi_simule=None, avant_demarrage=None):
+        """Crée et démarre un lecteur dans le dossier local/ du groupe, et attend qu'il soit prêt."""
+        cfg = cfg or self.cfg()
+        with _creation:
+            config.LOCAL, config.CACHE = self.local, self.local / "cache"
+            config.FICHIER = self.local / "lecteur.json"
+            L = app.Lecteur(Sortie(), dict(cfg), wifi=wifi_simule or wifi.WifiSimule(delai_connexion=1.0))
+        L.demarrages = []
+        L.biblio.charger_playlist = playlist_spotify
+        L.biblio.image = lambda url, taille: None
+
+        def demarrer(nom, contexte, titre=None):
+            L.demarrages.append((contexte, titre))
+            L.soloist.demarrer(contexte, titre)
+            return True
+        L.biblio.demarrer = demarrer
+        if avant_demarrage:
+            avant_demarrage(L)
+        L.demarrer()
+        attendu = len(cfg.get("playlists") or []) + len(charger_locales(self.musique))
+        attendre(lambda: L.ecran != "chargement" and len(L.playlists) == attendu
+                 and L.soloist_ok and L.spotify_connecte, 5)
+        self.L = L
+        self._lecteurs.append(L)
+        return L
+
+    def fermer(self):
+        for L in self._lecteurs:
+            L.arreter()
+        time.sleep(0.15)
+        self._tmp.cleanup()
+
+    # Boutons et état
+
+    def appui(self, nom, duree=0.1, apres=0.3, image=None):
+        self.L.evenement_bouton(nom, True)
+        time.sleep(duree)
+        if image:
+            self.garder_image(image)
+        self.L.evenement_bouton(nom, False)
+        time.sleep(apres)
+
+    def garder_image(self, nom):
+        if self.images and self.L.sortie.image is not None:
+            self.L.sortie.image.save(Path(self.images) / f"{nom}.png")
+
+    def dans_la_boucle(self, fonction):
+        """Exécute `fonction` dans le fil du lecteur, comme un événement."""
+        fait = threading.Event()
+        self.L.q.put(("appel", lambda: (fonction(), fait.set())))
+        fait.wait(2)
+
+    def eteindre(self):
+        self.dans_la_boucle(lambda: setattr(self.L, "allume", False))
+
+    def journal(self):
+        try:
+            return [json.loads(ligne) for ligne in (self.local / "journal.jsonl").read_text().splitlines()]
+        except FileNotFoundError:
+            return []
+
+    def volume_fichier(self):
+        return json.loads((self.local / "volume.json").read_text())["volume"]
+
+    def positions(self):
+        try:
+            return json.loads((self.local / "positions.json").read_text())
+        except FileNotFoundError:
+            return {}
+
+    def avis_ajoute(self, avant, avis, titre):
+        lignes = self.journal()
+        return len(lignes) == avant + 1 and lignes[-1]["avis"] == avis and lignes[-1]["titre"] == titre
+
+    def index_local(self):
+        return (self.L.local or {}).get("index")
+
+    def joue_local(self):
+        return bool((self.L.local or {}).get("joue"))
+
+    def titre_spotify(self):
+        return (self.L.etat.get("item") or {}).get("uri")
+
+    def aller_aux_playlists(self):
+        for _ in range(4):
+            if self.L.ecran == "playlists":
+                return
+            self.appui("Y")
+
+    def ouvrir_playlist(self, idx):
+        self.aller_aux_playlists()
+        while self.L.sel_playlist > idx:
+            self.appui("A")
+        while self.L.sel_playlist < idx:
+            self.appui("B")
+        self.appui("X")
+
+    def choisir_titre(self, i):
+        for _ in range(6):
+            if self.L.sel_titre == i:
+                return
+            self.appui("B")
+
+    # Podcasts sans lecteur
+
+    def podcasts(self):
+        return podcasts.Podcasts(self.musique, lambda: ([], 20), en_ligne=lambda: self.en_ligne,
+                                 proteges=lambda: set(self.proteges), horloge=self.horloge,
+                                 place_libre=lambda dossier: self.place)
+
+    def liste(self):
+        return charger_locales(self.musique)
+
+
+# Faux serveur de podcasts
+
+class Serveur:
+    """Petit serveur HTTP local. routes : chemin -> {"corps", "type", "lent", "coupure",
+    "redirection"}. Il note chaque requête (chemin, User-Agent)."""
+
+    def __init__(self):
+        self.routes, self.requetes, self.verrou = {}, [], threading.Lock()
+        serveur = self
+
+        class Requete(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                chemin = self.path.split("?", 1)[0]
+                with serveur.verrou:
+                    serveur.requetes.append((chemin, self.headers.get("User-Agent")))
+                    route = serveur.routes.get(chemin)
+                if route is None:
+                    self.send_error(404)
+                    return
+                if "redirection" in route:
+                    self.send_response(301)
+                    self.send_header("Location", route["redirection"])
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                corps = route["corps"]
+                self.send_response(200)
+                self.send_header("Content-Type", route.get("type", "application/octet-stream"))
+                self.send_header("Content-Length", str(len(corps)))
+                self.end_headers()
+                envoi = corps[:route["coupure"]] if route.get("coupure") is not None else corps
+                morceaux = 20 if route.get("lent") else 1
+                pas = max(1, -(-len(envoi) // morceaux))
+                try:
+                    for i in range(0, len(envoi), pas):
+                        self.wfile.write(envoi[i:i + pas])
+                        self.wfile.flush()
+                        if route.get("lent"):
+                            time.sleep(route["lent"] / morceaux)
+                except OSError:
+                    pass
+                self.close_connection = True
+
+        self.http = ThreadingHTTPServer(("127.0.0.1", 0), Requete)
+        self.http.daemon_threads = True
+        threading.Thread(target=self.http.serve_forever, daemon=True).start()
+        self.base = f"http://127.0.0.1:{self.http.server_port}"
+
+    def route(self, chemin, **route):
+        with self.verrou:
+            self.routes[chemin] = route
+
+    def retirer(self, chemin):
+        with self.verrou:
+            self.routes.pop(chemin, None)
+
+    def compte(self, chemin):
+        with self.verrou:
+            return sum(1 for c, _ in self.requetes if c == chemin)
+
+
+_serveur = None
+_verrou_serveur = threading.Lock()
+
+
+def serveur():
+    global _serveur
+    with _verrou_serveur:
+        if _serveur is None:
+            _serveur = Serveur()
+        return _serveur
+
+
+def image_png(couleur, cote=600):
+    tampon = io.BytesIO()
+    Image.new("RGB", (cote, cote), couleur).save(tampon, "PNG")
+    return tampon.getvalue()
+
+
+class FauxPodcast:
+    """Un faux podcast sur le serveur : son flux, ses épisodes, leurs images."""
+
+    def __init__(self, prefixe, titre="Histoires essai"):
+        self.serveur = serveur()
+        self.prefixe, self.titre, self.episodes = prefixe, titre, []
+        self.chemin_flux = f"/{prefixe}/flux.xml"
+        self.url = self.serveur.base + self.chemin_flux
+        self.serveur.route(f"/{prefixe}/podcast.png", corps=image_png((40, 90, 200)), type="image/png")
+
+    def ajouter(self, k, titre=None, jours=None, duree="00:10:00", taille=40000, image_unique=False, **route):
+        ep = {"k": k, "titre": f"Histoire {k}" if titre is None else titre, "guid": f"{self.prefixe}-{k}",
+              "date": DEBUT + timedelta(days=k if jours is None else jours), "duree": duree,
+              "chemin": f"/{self.prefixe}/ep{k}.mp3",
+              "image": f"/{self.prefixe}/img-{k}.png" if image_unique else f"/{self.prefixe}/img{k % 3}.png",
+              "corps": os.urandom(taille)}
+        self.serveur.route(ep["chemin"], corps=ep["corps"], type="audio/mpeg", **route)
+        self.serveur.route(ep["image"], corps=image_png((k * 30 % 255, 120, 60)), type="image/png")
+        self.episodes.append(ep)
+        return ep
+
+    def publier(self, corps=None):
+        base = self.serveur.base
+        if corps is None:
+            items = "".join(
+                f"<item><title>{escape(e['titre'])}</title><guid>{e['guid']}</guid>"
+                f"<pubDate>{format_datetime(e['date'])}</pubDate>"
+                f"<itunes:duration>{e['duree']}</itunes:duration>"
+                f"<enclosure url={quoteattr(base + e['chemin'])} length=\"{len(e['corps'])}\" "
+                f"type=\"audio/mpeg\"/><itunes:image href={quoteattr(base + e['image'])}/></item>"
+                for e in reversed(self.episodes))
+            corps = (f'<?xml version="1.0" encoding="UTF-8"?><rss version="2.0" '
+                     f'xmlns:itunes="http://www.itunes.com/dtds/podcast-1.0.dtd"><channel>'
+                     f"<title>{escape(self.titre)}</title>"
+                     f"<itunes:image href={quoteattr(base + '/' + self.prefixe + '/podcast.png')}/>"
+                     f"{items}</channel></rss>").encode()
+        self.serveur.route(self.chemin_flux, corps=corps, type="application/rss+xml")
+
+
+# Lancement des groupes
+
+def lancer(fonctions, images=None):
+    """Lance les groupes d'essais en même temps, affiche les résultats dans l'ordre et
+    renvoie le code de sortie (0 si tout a réussi)."""
+    debut = time.monotonic()
+
+    def un_groupe(fonction):
+        g = Groupe(fonction.__name__.replace("essai_", ""), images)
+        try:
+            fonction(g)
+        except Exception:
+            g.resultats.append((f"{g.nom} : erreur dans l'essai", False, traceback.format_exc(limit=4)))
+        finally:
+            g.fermer()
+        return g
+
+    with ThreadPoolExecutor(max_workers=len(fonctions)) as pool:
+        groupes = list(pool.map(un_groupe, fonctions))
+    total = ok = 0
+    for g in groupes:
+        print(f"\n-- {g.nom}")
+        for nom, reussi, detail in g.resultats:
+            total += 1
+            ok += reussi
+            print(("OK     " if reussi else "ECHEC  ") + nom + (f"  ({detail})" if detail else ""))
+    total += 1
+    ok += not ERREURS
+    print(("\nOK     " if not ERREURS else "\nECHEC  ") + f"Aucune erreur dans le lecteur ({len(ERREURS)})"
+          + (f"  {ERREURS[:3]}" if ERREURS else ""))
+    print(f"\nRésultat : {ok} sur {total} réussis ({time.monotonic() - debut:.0f} s)")
+    return 0 if ok == total else 1
