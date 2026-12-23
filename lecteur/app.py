@@ -21,7 +21,8 @@ Y en bas à droite.
 - Veille automatique : 30 min sans musique ni appui, ou 2 h de musique sans appui
   (durées réglables). En veille : écran noir, son arrêté, Wi-Fi coupé (après la fin des
   téléchargements de podcasts, 30 min au plus).
-- X et Y maintenus 5 s : mode configuration.
+- X et Y maintenus 5 s : mode configuration, pour ajouter un réseau Wi-Fi avec un téléphone
+  (configuration.py). Y quitte, X change de code QR. La musique se met en pause.
 
 Deux sources de musique :
 - « spotify » : les playlists autorisées, jouées par Soloist ;
@@ -38,6 +39,7 @@ from pathlib import Path
 
 from . import config, rendu, reseau
 from .bibliotheque import Bibliotheque, charger_locales
+from .configuration import Configuration
 from .joueur_local import creer_joueur
 from .podcasts import Podcasts
 from .signaux import Signaux
@@ -53,6 +55,7 @@ LUNE_FIN = 3.0            # Y maintenu : veille
 SOLEIL_DEBUT = 0.3        # en veille, Y maintenu : le soleil apparaît
 REVEIL = 2.0              # en veille, Y maintenu : rallumage
 CONFIGURATION = 5.0       # X et Y maintenus : mode configuration
+AU_REPOS = ("veille", "config")   # sur ces écrans, rien ne joue et rien ne change tout seul
 ECRAN_LECTURE = 20.0      # écran éteint après 20 s de musique sans appui
 ECRAN_MENU = 300.0        # écran éteint après 5 min sans appui
 DUREE_COEUR = 1.8
@@ -99,6 +102,8 @@ class Lecteur:
         self.derniere_musique = time.monotonic()  # dernier moment où la musique jouait (veille automatique)
         self.wifi_attente = None    # en veille : échéance de l'attente des podcasts avant de couper le Wi-Fi
         self.derniere_pause_veille = 0.0
+        self.configuration = None   # mode configuration en cours
+        self.ecran_avant = None     # écran à retrouver quand il se termine
         self.playlists = []
         self.sel_playlist = 0
         self.ouverte = 0
@@ -156,6 +161,7 @@ class Lecteur:
 
         self._sale = True
         self._derniere_image = 0.0
+        self._etape_dessinee = None
         self.soloist = Soloist(self.cfg["soloist_ws"], lambda ev: self.q.put(("soloist", ev)))
 
         # Podcasts : téléchargés dans leur propre fil, pour ne jamais ralentir la lecture
@@ -217,13 +223,21 @@ class Lecteur:
             "podcasts_en_cours": self.podcasts.occupe,
             "signaux": self._signaux_recents(),
             "suggestions": self._suggestions(),
+            "configuration": self._etat_configuration(),
         }
+
+    def _etat_configuration(self):
+        """Jamais de nom de réseau ni de mot de passe ici."""
+        c = self.configuration
+        return {"etape": c.etape, "page": c.adresse_page} if c else None
 
     def _etat_wifi(self):
         if not self.wifi.allume:
             return "coupé"
         if self.wifi_attente is not None:
             return "en attente des podcasts"
+        if self.configuration:
+            return "mode configuration"
         return "allumé" if self.wifi.connecte() else "connexion"
 
     # Boucle principale : tout l'état est modifié ici, dans un seul fil
@@ -399,10 +413,10 @@ class Lecteur:
             return
         else:
             return
-        # En veille, le Wi-Fi est coupé exprès : ce n'est pas une coupure d'Internet, on ne
+        # En veille et en mode configuration, le Wi-Fi est coupé exprès : ce n'est pas une coupure d'Internet, on ne
         # change ni l'écran ni la playlist du réveil.
         if (avant == "playing" and self.etat.get("status") != "playing" and self.source == "spotify"
-                and self._hors_ligne() and not self.pause_demandee and self.ecran != "veille"):
+                and self._hors_ligne() and not self.pause_demandee and self.ecran not in AU_REPOS):
             self._basculer_hors_ligne()
         self._proteger()
 
@@ -415,15 +429,16 @@ class Lecteur:
         self.spotify_connecte = connecte
 
     def _proteger(self):
-        """Seulement les playlists autorisées, au volume qu'elle a choisi. En veille, rien."""
+        """Seulement les playlists autorisées, au volume qu'elle a choisi. En veille et en mode
+        configuration, rien."""
         if not self.etat.get("is_active"):
             return
         maintenant = time.monotonic()
-        if self.ecran == "veille":
+        if self.ecran in AU_REPOS:
             # En veille, rien ne joue : ni sa playlist lancée depuis le téléphone d'un parent,
             # ni un autre contenu. On met en pause, sans jamais relancer sa musique.
             if self.etat.get("status") == "playing" and maintenant - self.derniere_pause_veille > PAUSE_EN_VEILLE:
-                print("En veille : Spotify a démarré -> pause", flush=True)
+                print("Lecteur au repos : Spotify a démarré -> pause", flush=True)
                 self.derniere_pause_veille = maintenant
                 self.pause_demandee = True
                 self.soloist.commande("pause")
@@ -670,7 +685,7 @@ class Lecteur:
             self.superposition = None   # relâché trop tôt : on annule
         if deja or self.ecran == "veille" or self.appuis:
             return
-        if nom == "Y" and duree >= LUNE_DEBUT:
+        if nom == "Y" and duree >= LUNE_DEBUT and self.ecran != "config":
             return
         if nom in ("A", "B") and self.ecran in ("lecture", "titres") and duree >= APPUI_LONG:
             return
@@ -682,13 +697,11 @@ class Lecteur:
         if t >= self.prochain_signal:
             self.prochain_signal = t + SUIVI_SIGNAUX
             self.signaux.suivre(self._titre_pour_signaux(), t)
-        if "X" in self.appuis and "Y" in self.appuis:
+        if "X" in self.appuis and "Y" in self.appuis and self.ecran not in AU_REPOS:
             debut = max(self.appuis["X"], self.appuis["Y"])
-            if t - debut >= CONFIGURATION and "X" not in self.consommes:
+            if t - debut >= CONFIGURATION and not {"X", "Y"} & self.consommes:
                 self.consommes.update(("X", "Y"))
-                self.superposition = None
-                self.ecran = "config"
-                self._sale = True
+                self._entrer_configuration()
             return
         for nom, t0 in list(self.appuis.items()):
             if nom in self.consommes:
@@ -702,6 +715,8 @@ class Lecteur:
                     self.superposition = ("soleil", (d - SOLEIL_DEBUT) / (REVEIL - SOLEIL_DEBUT))
                     self._sale = True
                 continue
+            if self.ecran == "config":
+                continue                    # pas de veille ici : Y quitte, quand elle le relâche
             if nom == "Y" and d >= LUNE_DEBUT:
                 if d >= LUNE_FIN:
                     self.consommes.add("Y")
@@ -726,7 +741,7 @@ class Lecteur:
                     self._sale = True
 
         # Écran éteint après un moment sans appui
-        if self.allume and self.ecran not in ("veille", "chargement") and not self.appuis:
+        if self.allume and self.ecran not in ("veille", "chargement", "config") and not self.appuis:
             delai = ECRAN_LECTURE if self.ecran == "lecture" and self._joue() else ECRAN_MENU
             if t - self.dernier_appui > delai:
                 self.allume = False
@@ -787,9 +802,13 @@ class Lecteur:
                     self._ouvrir(idx)
                 else:
                     self.ecran = "playlists"
-        elif e == "config":
+        elif e == "config" and self.configuration:
+            self.configuration.action()
             if nom == "Y":
-                self.ecran = "playlists"
+                self.configuration.quitter()
+                self._fin_configuration(self.configuration, False)
+            elif nom == "X":
+                self.configuration.changer_code()
 
     def _ouvrir(self, idx):
         self.ouverte = idx
@@ -905,7 +924,7 @@ class Lecteur:
         if not positif and joue and not retire:
             def suivant():
                 # Elle n'a pas changé de titre entre-temps, et le lecteur n'est pas en veille.
-                if self._titre_en_cours() == uri and self.ecran != "veille":
+                if self._titre_en_cours() == uri and self.ecran not in AU_REPOS:
                     self.suivi_selection = (uri, contexte, time.monotonic() + SUIVI_SELECTION)
                     self.signaux.action("naime_pas")   # pas un titre passé : l'avis est déjà noté
                     self._sauter(1)
@@ -948,7 +967,7 @@ class Lecteur:
     def _veille_automatique(self, t):
         """30 min sans musique ni appui, ou 2 h de musique sans appui : veille.
         Tout appui remet les durées à zéro ; une pause ne compte pas comme de la musique."""
-        if self.ecran == "veille" or self.appuis:
+        if self.ecran in AU_REPOS or self.appuis:
             return
         if self._joue():
             self.derniere_musique = t
@@ -964,17 +983,50 @@ class Lecteur:
         """Veille, manuelle (Y 3 s) ou automatique : écran noir, son arrêté (la position des
         longues histoires est gardée), Wi-Fi coupé après les téléchargements en cours."""
         self.superposition = None
-        self._pause_locale()
-        if self.etat.get("is_active") and self.etat.get("status") == "playing":
-            self.pause_demandee = True
-            self.soloist.commande("pause")
+        self._tout_mettre_en_pause()
         self.ecran = "veille"
         self.allume = False
         self._sale = True
         self.podcasts.suspendre()   # aucune nouvelle vérification de podcast en veille
-        self.signaux.garder()      # la veille est une pause : l'écoute continue au réveil
         self.wifi_attente = time.monotonic() + self._minutes("attente_podcasts", ATTENTE_PODCASTS)
         self._wifi_en_veille(time.monotonic())
+
+    def _tout_mettre_en_pause(self):
+        self._pause_locale()
+        if self.etat.get("is_active") and self.etat.get("status") == "playing":
+            self.pause_demandee = True
+            self.soloist.commande("pause")
+        self.signaux.garder()      # c'est une pause : l'écoute continue ensuite
+
+    # Mode configuration
+
+    def _entrer_configuration(self):
+        """X et Y 5 s : la musique se met en pause, et le Wi-Fi sert à ajouter un réseau."""
+        self.superposition = None
+        self.ecran_avant = self.ecran
+        self._tout_mettre_en_pause()
+        self.podcasts.suspendre()
+        self.podcasts.interrompre()     # le Wi-Fi va changer : le téléchargement reprendra après
+        self.ecran, self.allume = "config", True
+        conf = Configuration(self.wifi, reseau.internet_disponible,
+                             lambda accepte: self.q.put(("appel", lambda: self._fin_configuration(conf, accepte))))
+        self.configuration = conf
+        conf.demarrer()
+        self._sale = True
+
+    def _fin_configuration(self, conf, accepte):
+        """Réseau ajouté : écran des playlists. Sinon, l'écran d'avant. La musique reste en pause."""
+        if self.configuration is not conf:
+            return                      # déjà quitté avec Y
+        self.configuration = None
+        if accepte or self.ecran_avant == "chargement":
+            self.ecran = "playlists"
+        else:
+            self.ecran = self.ecran_avant
+        self.dernier_appui = time.monotonic()
+        self.prochaine_verification = 0.0       # on cherche Internet dès que le Wi-Fi est revenu
+        self.podcasts.reprendre()
+        self._sale = True
 
     def _wifi_en_veille(self, t):
         """En veille : le Wi-Fi est coupé quand aucun podcast ne se télécharge. Après
@@ -1121,6 +1173,11 @@ class Lecteur:
     def _dessiner_si_besoin(self):
         t = time.monotonic()
         anime = self.allume and self.ecran in ("chargement", "playlists", "titres", "lecture")
+        if self.ecran == "config" and self.configuration:
+            etape = self.configuration.etape
+            anime = etape in ("recherche", "essai")
+            if etape != self._etape_dessinee:
+                self._etape_dessinee, self._sale = etape, True      # dessiner, même si une image vient de partir
         if not (self._sale or anime or self.superposition):
             return
         if t - self._derniere_image < 1.0 / IMAGES_PAR_SECONDE:
@@ -1200,4 +1257,5 @@ class Lecteur:
             "pas_volume": PAS_VOLUME,
             "lecture": self._vue_lecture_locale() if local else self._vue_lecture_spotify(),
             "superposition": self.superposition,
+            "configuration": self.configuration.vue() if self.configuration else None,
         }

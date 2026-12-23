@@ -27,6 +27,8 @@ PAQUETS=(
     mpv                                        # lecture des fichiers
     pipewire pipewire-bin wireplumber          # le son
     dbus-user-session libpam-systemd           # session du compte, sans personne de connecté
+    network-manager wpasupplicant              # le Wi-Fi (déjà là sur Raspberry Pi OS)
+    dnsmasq-base polkitd python3-jeepney       # mode configuration : adresses, droits, D-Bus
 )
 
 avec_soloist=oui
@@ -120,6 +122,19 @@ if [ $avec_soloist = oui ]; then
     fi
     "$SOLOIST" --version
 fi
+
+
+etape "Mode configuration Wi-Fi"
+# Les droits du compte lecteur auprès de NetworkManager (expliqués dans le fichier)
+install -d -m 755 /etc/polkit-1/rules.d /etc/NetworkManager/dnsmasq-shared.d
+install -m 644 "$SOURCE/installation/50-lecteur-wifi.rules" /etc/polkit-1/rules.d/
+# Sur le Wi-Fi du lecteur, tous les noms de sites mènent à sa page : le téléphone l'ouvre seul.
+# Ce fichier ne sert que lorsque le lecteur crée son propre Wi-Fi.
+printf "address=/#/10.42.0.1\nfilter-AAAA\n" > /etc/NetworkManager/dnsmasq-shared.d/lecteur.conf
+# Les téléphones cherchent cette page sur le port 80, d'habitude réservé à l'administrateur.
+echo "net.ipv4.ip_unprivileged_port_start = 80" > /etc/sysctl.d/90-lecteur.conf
+sysctl -q -p /etc/sysctl.d/90-lecteur.conf
+echo "Prêt."
 
 
 etape "Démarrage automatique"

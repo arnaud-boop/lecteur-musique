@@ -1,0 +1,18 @@
+// Copié dans /etc/polkit-1/rules.d par installer.sh.
+// Le compte « lecteur » n'est pas administrateur. Pour le mode configuration Wi-Fi et la
+// veille, NetworkManager lui permet seulement ceci :
+//   wifi.scan               chercher les réseaux
+//   network-control         se connecter à un réseau, ou s'en déconnecter
+//   settings.modify.system  enregistrer un réseau ajouté (NetworkManager n'a pas de droit plus
+//                           étroit : celui-ci permet aussi de lire et changer les autres réseaux)
+//   wifi.share.protected    créer le Wi-Fi du lecteur, protégé par un mot de passe
+//   enable-disable-wifi     couper le Wi-Fi en veille
+polkit.addRule(function (action, subject) {
+    var permis = ["wifi.scan", "network-control", "settings.modify.system", "wifi.share.protected",
+                  "enable-disable-wifi"];
+    var prefixe = "org.freedesktop.NetworkManager.";
+    if (subject.user == "lecteur" && action.id.indexOf(prefixe) == 0 &&
+        permis.indexOf(action.id.slice(prefixe.length)) >= 0) {
+        return polkit.Result.YES;
+    }
+});

@@ -10,6 +10,8 @@ StartLimitIntervalSec=0
 [Service]
 WorkingDirectory=/opt/lecteur
 Environment=PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
+# Le vrai Wi-Fi, par NetworkManager (sans cette ligne : Wi-Fi simulé)
+Environment=LECTEUR_WIFI=networkmanager
 ExecStart=/usr/bin/python3 -m lecteur
 Restart=always
 RestartSec=2

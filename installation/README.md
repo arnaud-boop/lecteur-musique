@@ -7,6 +7,7 @@ machine virtuelle Debian 13 avec 512 Mo de mémoire, pas encore sur un vrai Pi.
 
 - Le compte `lecteur`, avec `sudo` sans mot de passe.
 - Une partition montée sur `/donnees` à chaque démarrage.
+- Le Wi-Fi géré par NetworkManager (c'est le cas de Raspberry Pi OS).
 - Le Pi a Internet.
 
 ## Installer
@@ -55,6 +56,11 @@ Une version de Soloist expire 90 jours après sa fabrication. Pour prendre la de
 - `/donnees/musique` : les fichiers audio et les podcasts.
 - `/donnees/soloist` : clé et session Spotify, lisibles par le seul compte `lecteur`.
 - `/donnees/soloist-cache` : tampon de lecture de Soloist, 500 Mo au plus.
+- `/etc/polkit-1/rules.d/50-lecteur-wifi.rules` : ce que NetworkManager permet au compte
+  `lecteur`, qui n'est pas administrateur : chercher des réseaux, se connecter, enregistrer un
+  réseau, créer son propre Wi-Fi et couper le Wi-Fi. Chaque droit est expliqué dans le fichier.
+- `/etc/NetworkManager/dnsmasq-shared.d/lecteur.conf` et `/etc/sysctl.d/90-lecteur.conf` :
+  pour que la page du mode configuration s'ouvre seule sur le téléphone.
 - `/etc/systemd/user/` : les services `lecteur` et `soloist`. Ils tournent dans la session du
   compte `lecteur`, comme PipeWire, et sont relancés après une panne.
 
@@ -62,5 +68,8 @@ Une version de Soloist expire 90 jours après sa fabrication. Pour prendre la de
 
 - PipeWire (WirePlumber) : `/home/lecteur/.local/state/wireplumber`, le volume des sorties.
 - Le lecteur et mpv : une prise dans `/tmp`, en mémoire.
+- NetworkManager : les réseaux ajoutés, avec leur mot de passe, dans
+  `/etc/NetworkManager/system-connections/` (lisible par l'administrateur seulement), et son état
+  dans `/var/lib/NetworkManager/`. Ces réseaux doivent survivre à un redémarrage.
 - Le système : `/var/log` (dont le journal), `/var/lib/systemd` (dont l'heure gardée à
   l'arrêt, `timesync/clock`), `/var/lib/cloud`, et les mises à jour automatiques d'APT.

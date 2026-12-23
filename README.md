@@ -38,7 +38,7 @@ A en haut à gauche, B en bas à gauche, X en haut à droite, Y en bas à droite
   rallume seulement. Exception sur l'écran Lecture : un appui court sur A ou B rallume
   l'écran et change le volume tout de suite (maintenu 1 s, il rallume seulement).
 - Y maintenu 3 s : veille. En veille, Y maintenu 2 s : rallumage (même titre, en pause).
-- X et Y maintenus 5 s : mode configuration.
+- X et Y maintenus 5 s : mode configuration, pour ajouter un Wi-Fi (voir plus bas).
 
 ## Volume
 
@@ -67,8 +67,36 @@ A en haut à gauche, B en bas à gauche, X en haut à droite, Y en bas à droite
 - Durées réglables dans `local/lecteur.json`, en minutes : `veille_sans_musique` (30),
   `veille_avec_musique` (120) et `attente_podcasts` (30).
 - Sur le Mac, le Wi-Fi est simulé : celui du Mac n'est jamais touché. Le simulateur
-  affiche sous l'écran l'état de la veille et du Wi-Fi. La version du Pi viendra à
-  l'étape 6. L'arrêt complet n'est pas encore codé.
+  affiche sous l'écran l'état de la veille et du Wi-Fi. L'arrêt complet n'est pas encore codé.
+
+## Ajouter un Wi-Fi en voyage
+
+Avec un téléphone, sans ordinateur :
+
+1. Maintenir X et Y 5 s. La musique se met en pause, le lecteur cherche les réseaux, puis il
+   crée son propre Wi-Fi et affiche un code QR.
+2. Scanner le code avec le téléphone et rejoindre ce Wi-Fi. Une page s'ouvre. Sinon, X
+   affiche un deuxième code QR qui y mène (il vient aussi seul après 12 s).
+3. Choisir le réseau et taper son mot de passe. Le lecteur l'essaie. Une coche : c'est
+   réussi, retour aux playlists. Une croix : le code QR revient.
+
+- Partage de connexion du même téléphone : il ne peut pas être dans la liste. Taper son nom
+  dans la page, envoyer, puis activer le partage. Le lecteur le cherche pendant 2 min.
+  Majuscules, accents et apostrophes n'ont pas besoin d'être exacts. Sur un iPhone 12 ou plus
+  récent, si le lecteur ne trouve pas le partage, activer « Maximiser la compatibilité » dans
+  Réglages > Partage de connexion.
+- Y quitte à tout moment, et l'écran d'avant revient. Sans action pendant 10 min, le mode se
+  termine seul, même si un téléphone reste relié. Le lecteur revient alors à son Wi-Fi habituel.
+- Les réseaux déjà connus sont gardés. Un essai raté n'en change aucun.
+- Réseau accepté mais sans Internet : une coche, avec « Pas d'Internet ». Il est gardé, et le
+  lecteur joue ses fichiers hors ligne.
+- Limites : 2.4 GHz seulement, pas de Wi-Fi avec page de connexion, ni d'entreprise.
+- Le Wi-Fi du lecteur a un nom et un mot de passe nouveaux à chaque fois. La page répond
+  seulement sur ce Wi-Fi, et seulement dans ce mode. Le mot de passe tapé reste dans le
+  lecteur : ni affiché, ni écrit dans un message.
+- Dans le simulateur, le Wi-Fi est simulé (celui du Mac n'est jamais touché). « Scanner avec le
+  téléphone » montre la page du téléphone à côté du lecteur, et une liste choisit le résultat de
+  l'essai.
 
 ## Signaux d'écoute
 
@@ -163,7 +191,10 @@ Chaque podcast devient une playlist hors ligne, par exemple pour l'avion.
 - `lecteur/podcasts.py` : téléchargement automatique des podcasts.
 - `lecteur/reseau.py` : le lecteur a-t-il Internet ?
 - `lecteur/signaux.py` : signaux d'écoute et suggestions pour les parents.
-- `lecteur/wifi.py` : Wi-Fi coupé en veille (simulé sur le Mac).
+- `lecteur/wifi.py` : Wi-Fi coupé en veille et mode configuration (simulé sur le Mac).
+- `lecteur/wifi_nm.py` : le même, sur le Pi, avec NetworkManager.
+- `lecteur/configuration.py`, `lecteur/page_wifi.py`, `lecteur/codeqr.py` : déroulement du mode
+  configuration, page du téléphone et codes QR.
 - `lecteur/spotify_web.py` : connexion à l'API Web de Spotify (méthode PKCE,
   sans secret). Première connexion : `python3 lecteur/spotify_web.py`
 - `installation/` : script d'installation sur le Pi, services et mode d'emploi.
@@ -176,6 +207,8 @@ Chaque podcast devient une playlist hors ligne, par exemple pour l'avion.
   raccourcies.
 - `outils/essai_3d.py` : essais automatiques des signaux d'écoute (étape 3d), avec une
   date simulée et une lecture accélérée.
+- `outils/essai_wifi.py` : essais automatiques du mode configuration Wi-Fi, avec de faux
+  réseaux.
 - `outils/essais_communs.py` : faux Soloist, faux lecteur de fichiers, faux serveur de
   podcasts et lancement des groupes d'essais en même temps, pour les essais.
 

@@ -9,8 +9,11 @@ import unicodedata
 
 from PIL import Image, ImageDraw, ImageFont
 
+from .codeqr import MARGE as MARGE_QR
+
 TAILLE = 240
 NOIR = (0, 0, 0)
+BLANC = (255, 255, 255)
 FOND = (18, 22, 38)
 TEXTE = (246, 246, 250)
 GRIS = (150, 158, 182)
@@ -21,6 +24,7 @@ PISTE = (52, 60, 92)
 ACCENT = (255, 199, 64)
 ROSE = (255, 96, 128)
 BLEU = (110, 170, 255)
+VERT = (64, 190, 120)
 
 COINS = {"A": (14, 30), "B": (14, 210), "X": (226, 30), "Y": (226, 210)}
 
@@ -60,7 +64,7 @@ def dessiner(v, image_de, t):
     img = Image.new("RGB", (TAILLE, TAILLE), FOND)
     e = v["ecran"]
     if e == "config":
-        _ecran_config(img)
+        _ecran_config(img, v.get("configuration"), t)
     elif not v["soloist_ok"]:
         _ecran_attente(img, t)
     elif e == "chargement":
@@ -184,11 +188,54 @@ def _ecran_chargement(img, t):
     texte(img, "Chargement", police(16), 20, 150, 200, GRIS, t)
 
 
-def _ecran_config(img):
+def _ecran_config(img, c, t):
+    """Mode configuration, pour un parent. Y quitte à tout moment, X change de code QR."""
     d = ImageDraw.Draw(img)
-    texte(img, "Mode configuration", police(18), 20, 92, 200, TEXTE)
-    texte(img, "Bientôt disponible", police(13), 20, 122, 200, GRIS)
+    if c and c["qr"]:
+        # Un code QR se lit mieux en noir sur blanc, grand, avec une marge blanche autour.
+        d.rectangle((0, 0, TAILLE, TAILLE), fill=BLANC)
+        bas = _code_qr(img, c["qr"], 206)
+        premier = c["etape"] == "code"
+        texte(img, "1. Rejoins le Wi-Fi" if premier else "2. Ouvre la page", police(15), 8, bas, 192, NOIR)
+        texte(img, "X : page pas ouverte" if premier else "X : premier code", police(11), 8, bas + 18, 192, (80, 86, 110))
+        icone(d, "retour", 222, bas + 14, (80, 86, 110), r=9)
+        return
+    etape = c["etape"] if c else "recherche"
+    if etape in ("recherche", "essai"):
+        debut = (t * 300) % 360
+        d.arc((90, 40, 150, 100), debut, debut + 270, fill=ACCENT, width=7)
+        if etape == "recherche":
+            texte(img, "Recherche des Wi-Fi", police(17), 14, 130, 212, TEXTE, t)
+        else:
+            texte(img, "Connexion à", police(14), 14, 118, 212, GRIS, t)
+            texte(img, c["message"], police(18), 14, 138, 212, TEXTE, t)
+            texte(img, c["detail"], police(14), 14, 168, 180, ACCENT, t)
+    elif etape == "accepte":
+        d.ellipse((75, 30, 165, 120), fill=VERT)
+        d.line(((97, 77), (113, 93), (143, 59)), fill=BLANC, width=10, joint="curve")
+        texte(img, c["message"], police(20), 14, 138, 212, TEXTE, t)
+        texte(img, c["detail"], police(14), 14, 168, 212, GRIS, t)
+        return
+    else:
+        d.ellipse((75, 30, 165, 120), fill=ROSE)
+        for sens in (-1, 1):
+            d.line((120 - 21, 75 - 21 * sens, 120 + 21, 75 + 21 * sens), fill=BLANC, width=10)
+        texte(img, c["message"], police(17), 14, 138, 212, TEXTE, t)
     coins(d, {"Y": ("retour", True)})
+
+
+def _code_qr(img, modules, place):
+    """Dessine un code QR centré en haut, avec sa marge blanche. Renvoie le bas du code."""
+    cote = len(modules) + 2 * MARGE_QR
+    pas = place // cote                     # un nombre entier de pixels par module : bords nets
+    x0 = (TAILLE - pas * cote) // 2 + pas * MARGE_QR
+    y0 = (place - pas * cote) // 2 + pas * MARGE_QR
+    d = ImageDraw.Draw(img)
+    for y, ligne in enumerate(modules):
+        for x, noir in enumerate(ligne):
+            if noir:
+                d.rectangle((x0 + x * pas, y0 + y * pas, x0 + (x + 1) * pas - 1, y0 + (y + 1) * pas - 1), fill=NOIR)
+    return place
 
 
 # Superpositions : cœur, visage triste (en gris : avis retiré), volume, lune (veille),
