@@ -38,21 +38,36 @@ PAGE = """<!doctype html>
   .temps { color: var(--gris); font-size: 14px; min-height: 20px; font-variant-numeric: tabular-nums; }
   .essais { display: flex; gap: 10px; align-items: center; color: var(--gris); font-size: 14px; }
   .essais label { display: flex; gap: 8px; align-items: center; cursor: pointer; }
+  .essais .deux { width: auto; height: auto; border-radius: 10px; padding: 8px 14px; font-size: 14px; }
+  .essais select { font-size: 14px; }
+  .scene { display: flex; flex-wrap: wrap; gap: 18px; align-items: center; justify-content: center; }
+  .telephone { width: 320px; height: 520px; border: 10px solid #05070f; border-radius: 30px; background: #fff; }
+  .telephone[hidden], .essais[hidden], button[hidden] { display: none; }
+  .avec-telephone .ecran { width: 240px; }
+  @media (max-width: 800px) {      /* panneau étroit : le téléphone sous le lecteur, les deux visibles */
+    .avec-telephone { gap: 8px; }
+    .telephone { width: 400px; max-width: 100%; height: clamp(300px, calc(100vh - 330px), 520px); }
+  }
   .essais input { width: 18px; height: 18px; accent-color: var(--accent); }
 </style>
 </head>
 <body>
-  <div class="boitier">
+  <div class="scene" id="scene"><div class="boitier">
     <div class="colonne"><button data-nom="A">A</button><button data-nom="B">B</button></div>
     <div class="ecran"><img id="ecran" alt="Écran du lecteur" src="/ecran.png"></div>
     <div class="colonne"><button data-nom="X">X</button><button data-nom="Y">Y</button></div>
   </div>
+  <iframe class="telephone" id="telephone" title="Page vue sur le téléphone" hidden></iframe></div>
+  <div class="essais"><label><input type="checkbox" id="hors-ligne"> Simuler une coupure d'Internet</label>
+  <button class="deux" id="deux">Maintenir X et Y 5 s</button></div>
+  <div class="essais" id="wifi" hidden><button class="deux" id="scanner">Scanner avec le téléphone</button>
+  <label>Le réseau choisi sera <select id="resultat-wifi"><option>accepté</option><option>refusé</option>
+  <option>absent</option></select></label></div>
   <div class="etat" id="etat"></div>
   <div class="temps" id="temps" title="Simulateur seulement : le lecteur n'affiche ni le temps ni le volume en chiffres"></div>
   <div class="temps" id="veille" title="Simulateur seulement : le Wi-Fi est simulé, celui du Mac ne change pas"></div>
   <div class="temps" id="signaux" title="Simulateur seulement : pour les parents, jamais sur l'écran du lecteur"></div>
   <div class="temps" id="suggestions"></div>
-  <div class="essais"><label><input type="checkbox" id="hors-ligne"> Simuler une coupure d'Internet</label></div>
   <p class="aide">Clique sur les boutons ou utilise les touches <b>A</b>, <b>B</b>, <b>X</b> et <b>Y</b> du clavier.
   Maintiens un bouton pour un appui long.<br>
   Liste des titres : <b>A</b> maintenu 1 s : j'aime, <b>B</b> maintenu 1 s : je n'aime pas
@@ -62,7 +77,9 @@ PAGE = """<!doctype html>
   <b>B</b> maintenu 1 s : titre suivant. Écran éteint : <b>A</b> ou <b>B</b> rallume l'écran et règle
   le volume tout de suite.<br>
   Partout : <b>Y</b> 3 s pour éteindre, puis <b>Y</b> 2 s pour rallumer ; <b>X</b> et <b>Y</b> ensemble 5 s
-  pour la configuration.<br>
+  pour ajouter un Wi-Fi (avec le bouton « Maintenir X et Y 5 s », ou les deux touches du clavier). Dans ce mode, <b>X</b> change de code QR et
+  <b>Y</b> quitte. « Scanner avec le téléphone » montre la page du téléphone à côté du lecteur.
+  Le Wi-Fi est simulé : tape un faux mot de passe.<br>
   Veille automatique : 30 min sans musique ni appui, ou 2 h de musique sans appui. En veille, le Wi-Fi
   (simulé) est coupé, après la fin des téléchargements de podcasts.<br>
   Signaux d'écoute (titre passé, écoute complète, réécoute) et suggestions pour les parents : affichés
@@ -119,6 +136,12 @@ PAGE = """<!doctype html>
                                + (c.en_pause ? ' (pause)' : '') + ', ' : '') + 'volume ' + e.volume + ' %';
       veille.textContent = (e.veille ? 'En veille' : 'Allumé') + ', Wi-Fi (simulé) : ' + e.wifi
                            + (e.podcasts_en_cours ? ', podcasts en cours de téléchargement' : '');
+      const mode = e.configuration;
+      zoneWifi.hidden = !mode;
+      adressePage = mode && mode.page;
+      scanner.hidden = !adressePage || !telephone.hidden;
+      // Comme un vrai téléphone : la page disparaît quand le lecteur a fini son essai.
+      if (!mode || mode.etape === 'accepte' || mode.etape === 'refuse') montrerTelephone(null);
       enVeille = e.veille;
       majEtat();
       signaux.textContent = 'Signaux : ' + (e.signaux.length ? e.signaux.slice().reverse().map(x =>
@@ -128,6 +151,31 @@ PAGE = """<!doctype html>
         '« ' + x.nom + ' » (' + x.raison + ')').join(', ') : 'aucune');
     }).catch(() => { temps.textContent = ''; veille.textContent = ''; });
   }, 1000);
+  const deux = document.getElementById('deux');     // une souris ne peut pas appuyer sur deux boutons
+  deux.addEventListener('click', () => {
+    if (deux.disabled) return;
+    deux.disabled = true;
+    ['X', 'Y'].forEach(nom => envoyer(nom, true));
+    setTimeout(() => { ['X', 'Y'].forEach(nom => envoyer(nom, false)); deux.disabled = false; deux.blur(); }, 5300);
+  });
+  // Le téléphone du parent, à côté du lecteur : sa vraie page, dans un cadre.
+  const zoneWifi = document.getElementById('wifi'), scanner = document.getElementById('scanner');
+  const telephone = document.getElementById('telephone');
+  let adressePage = null;
+  function montrerTelephone(adresse) {
+    if (telephone.hidden === !adresse) return;
+    telephone.hidden = !adresse;
+    telephone.src = adresse || 'about:blank';
+    document.getElementById('scene').classList.toggle('avec-telephone', !!adresse);
+    if (adresse) scrollTo(0, 0);
+  }
+  scanner.addEventListener('click', () => { if (adressePage) montrerTelephone(adressePage); scanner.hidden = true; });
+  const resultatWifi = document.getElementById('resultat-wifi');
+  resultatWifi.addEventListener('change', () => {
+    fetch('/simulation', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+                           body: JSON.stringify({ resultat_wifi: resultatWifi.value }) });
+    resultatWifi.blur();
+  });
   const caseHorsLigne = document.getElementById('hors-ligne');
   fetch('/etat').then(r => r.json()).then(e => { caseHorsLigne.checked = !!e.hors_ligne_simule; }).catch(() => {});
   caseHorsLigne.addEventListener('change', () => {
@@ -235,7 +283,10 @@ class Simulateur:
                         if nom in ("A", "B", "X", "Y"):
                             simulateur.lecteur.evenement_bouton(nom, bool(donnees.get("appuye")))
                     elif simulateur.lecteur and self.path == "/simulation":
-                        simulateur.lecteur.simuler_hors_ligne(bool(donnees.get("hors_ligne")))
+                        if "hors_ligne" in donnees:
+                            simulateur.lecteur.simuler_hors_ligne(bool(donnees["hors_ligne"]))
+                        if donnees.get("resultat_wifi") in ("accepté", "refusé", "absent"):
+                            simulateur.lecteur.wifi.resultat = donnees["resultat_wifi"]
                     self._envoyer(204, "text/plain", b"")
                 except (ValueError, OSError):
                     self._envoyer(400, "text/plain", b"requete invalide")

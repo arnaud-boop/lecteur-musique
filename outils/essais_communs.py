@@ -26,7 +26,7 @@ from xml.sax.saxutils import escape, quoteattr
 from PIL import Image
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from lecteur import app, config, podcasts, wifi  # noqa: E402
+from lecteur import app, config, configuration, podcasts, wifi  # noqa: E402
 from lecteur.bibliotheque import charger_locales  # noqa: E402
 
 SPOTIFY = "spotify:playlist:essai"
@@ -230,7 +230,7 @@ def preparer(bavard=False):
     app.reseau.internet_disponible = lambda delai=3.0: True
     app.traceback.print_exc = lambda: ERREURS.append(repr(sys.exc_info()[1]))
     if not bavard:
-        app.print = podcasts.print = wifi.print = lambda *a, **k: None
+        app.print = podcasts.print = wifi.print = configuration.print = lambda *a, **k: None
 
 
 def attendre(condition, delai=3.0):
