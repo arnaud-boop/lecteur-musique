@@ -231,9 +231,9 @@ def essai_longue_histoire(g):
     g.appui("Y")
     g.choisir_titre(0)
     g.appui("X", apres=0.1)                         # elle reprend l'histoire jusqu'à la fin
-    fini = attendre(lambda: signaux_de(g, h, "complete"), 15)
-    g.verifier("Écoutée en plusieurs fois jusqu'au bout : écoute complète, avancement effacé",
-               fini and h not in L.signaux.avancement)
+    # Le signal est écrit juste avant que l'avancement soit effacé : on attend les deux.
+    fini = attendre(lambda: signaux_de(g, h, "complete") and h not in L.signaux.avancement, 15)
+    g.verifier("Écoutée en plusieurs fois jusqu'au bout : écoute complète, avancement effacé", fini)
 
 
 def essai_moitie_deux_fois(g):

@@ -98,7 +98,11 @@ class JoueurMac:
 
 
 class JoueurMpv:
-    """mpv en arrière-plan, piloté par une prise locale (IPC JSON). À tester sur le Pi (étape 5)."""
+    """mpv en arrière-plan, piloté par une prise locale (IPC JSON).
+
+    À la fin d'un fichier, mpv s'arrête sur la dernière image (keep-open) : il ne joue plus, et
+    annonce une position un peu avant la durée. Le son, lui, va jusqu'au bout.
+    """
 
     def __init__(self):
         self._prise = os.path.join(tempfile.gettempdir(), f"lecteur-mpv-{os.getpid()}.sock")
@@ -113,7 +117,7 @@ class JoueurMpv:
         if self._proc is None or self._proc.poll() is not None:
             self._sock = None
             self._proc = subprocess.Popen(
-                ["mpv", "--idle=yes", "--no-video", "--no-terminal", "--keep-open=yes",
+                ["mpv", "--no-config", "--idle=yes", "--no-video", "--no-terminal", "--keep-open=yes",
                  f"--input-ipc-server={self._prise}"],
                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         if self._sock is None:
@@ -153,10 +157,15 @@ class JoueurMpv:
         self._commande("set_property", "volume", round(volume * 100))
         self._commande("set_property", "start", f"{float(position):.1f}")
         self._commande("loadfile", str(chemin), "replace")
+        inactif = 0
         for _ in range(30):  # attendre que la durée soit connue
             duree = self._propriete("duration")
             if duree:
                 return duree
+            # mpv n'a plus rien à jouer : fichier illisible, inutile d'attendre 3 s
+            inactif = inactif + 1 if self._propriete("idle-active") else 0
+            if inactif >= 4:
+                return None
             time.sleep(0.1)
         return None
 

@@ -1,0 +1,18 @@
+# Service du compte « lecteur » : copié dans /etc/systemd/user par installer.sh.
+[Unit]
+Description=Lecteur de musique et d'histoires
+ConditionUser=lecteur
+Wants=pipewire.service wireplumber.service
+After=pipewire.service wireplumber.service soloist.service
+# Après une panne, on relance toujours : personne n'est là pour le faire.
+StartLimitIntervalSec=0
+
+[Service]
+WorkingDirectory=/opt/lecteur
+Environment=PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
+ExecStart=/usr/bin/python3 -m lecteur
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=default.target

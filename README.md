@@ -166,6 +166,7 @@ Chaque podcast devient une playlist hors ligne, par exemple pour l'avion.
 - `lecteur/wifi.py` : Wi-Fi coupé en veille (simulé sur le Mac).
 - `lecteur/spotify_web.py` : connexion à l'API Web de Spotify (méthode PKCE,
   sans secret). Première connexion : `python3 lecteur/spotify_web.py`
+- `installation/` : script d'installation sur le Pi, services et mode d'emploi.
 - `outils/essai_3a.py` : essais de l'étape 3a.
 - `outils/essai_3g.py` : essais automatiques du volume, des boutons et des avis
   (étape 3g), sans Soloist, sans son et sans toucher au dossier `local/`.

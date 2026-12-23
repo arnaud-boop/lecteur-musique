@@ -260,7 +260,22 @@ def essai_spotify(g):
                and L.avis.get(TITRES_SPOTIFY[1]) == "naime_pas")
 
 
-GROUPES = [essai_depart_et_listes, essai_volume_et_lecture, essai_ecran_eteint, essai_avis, essai_spotify]
+def essai_panne_audio(g):
+    ouvrir_et_jouer(g)
+    L = g.L
+    g.dans_la_boucle(lambda: L.joueur.aller(200.0))
+    time.sleep(0.7)
+    L.joueur.panne()
+    repris = attendre(lambda: not L.joueur.en_panne and L.joueur.joue, 4)
+    position = L.joueur.etat()["position"] if repris else None
+    g.verifier("Lecteur audio arrêté tout seul : il est relancé au même endroit",
+               repris and g.joue_local() and g.index_local() == 0 and 199 <= position <= 204, f"position {position}")
+    L.joueur.panne(definitive=True)
+    g.verifier("S'il ne repart pas : l'écran passe en pause, sans rester bloqué",
+               attendre(lambda: not g.joue_local(), 6) and g.index_local() == 0)
+
+
+GROUPES = [essai_panne_audio, essai_depart_et_listes, essai_volume_et_lecture, essai_ecran_eteint, essai_avis, essai_spotify]
 
 
 def main():
