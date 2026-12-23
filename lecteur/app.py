@@ -40,6 +40,7 @@ from . import config, rendu, reseau
 from .bibliotheque import Bibliotheque, charger_locales
 from .joueur_local import creer_joueur
 from .podcasts import Podcasts
+from .signaux import Signaux
 from .soloist import Soloist
 from .wifi import creer_wifi
 
@@ -72,6 +73,7 @@ VEILLE_SANS_MUSIQUE = 30
 VEILLE_AVEC_MUSIQUE = 120
 ATTENTE_PODCASTS = 30     # en veille, attente maximale de la fin des téléchargements avant de couper le Wi-Fi
 SUIVI_LOCAL = 0.5         # on lit la position du fichier en cours toutes les 0,5 s
+SUIVI_SIGNAUX = 0.5       # signaux d'écoute : on regarde le titre en cours toutes les 0,5 s
 REPRISE_MIN = 360.0       # on retient la position des fichiers de plus de 6 min (histoires)
 REPRISE_RECUL = 5.0       # à la reprise, on recule de 5 s pour retrouver le fil
 SAUVER_POSITION = 10.0
@@ -127,6 +129,10 @@ class Lecteur:
         self.fichier_positions = config.LOCAL / "positions.json"
         self.positions = self._lire_positions()
         self.prochain_suivi = 0.0
+        self.prochain_signal = 0.0
+
+        # Signaux d'écoute (titres passés, écoutes complètes) : pour les parents seulement
+        self.signaux = Signaux(config.LOCAL)
         self.derniere_sauvegarde = 0.0
 
         # Internet
@@ -144,6 +150,8 @@ class Lecteur:
         self.silence_jusqua = 0.0   # pendant le contournement, on ne corrige pas le volume
         self.transition_jusqua = 0.0  # juste après un lancement, on ne juge pas la playlist
         self.prochain_chargement = 0.0
+        self.chargement_demande = 0     # numéro de la dernière lecture des playlists demandée
+        self.chargement_recu = 0        # numéro de la dernière reçue
 
         self._sale = True
         self._derniere_image = 0.0
@@ -206,6 +214,8 @@ class Lecteur:
             "veille": self.ecran == "veille",
             "wifi": self._etat_wifi(),
             "podcasts_en_cours": self.podcasts.occupe,
+            "signaux": self._signaux_recents(),
+            "suggestions": self._suggestions(),
         }
 
     def _etat_wifi(self):
@@ -229,7 +239,8 @@ class Lecteur:
                 maintenant = time.monotonic()
                 if maintenant >= self.prochain_chargement:
                     self.prochain_chargement = maintenant + RECHARGER_PLAYLISTS
-                    self.taches.submit(self._charger_playlists)
+                    self.chargement_demande += 1
+                    self.taches.submit(self._charger_playlists, self.chargement_demande)
                 # Wi-Fi coupé (veille) ou pas encore reconnecté : inutile de chercher Internet.
                 # Au réveil, on regarde dès que le Wi-Fi est revenu.
                 if maintenant >= self.prochaine_verification and self.wifi.connecte():
@@ -247,7 +258,11 @@ class Lecteur:
         elif genre == "soloist":
             self._soloist(ev[1])
         elif genre == "playlists":
-            self._playlists_chargees(ev[1])
+            # Deux lectures peuvent finir dans le désordre : une plus ancienne ne remplace
+            # jamais une plus récente (elle a lu les dossiers avant).
+            if ev[2] > self.chargement_recu:
+                self.chargement_recu = ev[2]
+                self._playlists_chargees(ev[1])
         elif genre == "reseau":
             if ev[1] != self.en_ligne:
                 print("Internet :", "disponible" if ev[1] else "indisponible", flush=True)
@@ -258,7 +273,7 @@ class Lecteur:
             ev[1]()
         self._sale = True
 
-    def _charger_playlists(self):
+    def _charger_playlists(self, numero=0):
         resultat = []
         for uri in self.cfg["playlists"]:
             try:
@@ -271,7 +286,7 @@ class Lecteur:
             resultat += charger_locales(Path(self.cfg["dossier_musique"]))
         except Exception as e:
             print("Musique du lecteur non lue :", e, flush=True)
-        self.q.put(("playlists", resultat))
+        self.q.put(("playlists", resultat, numero))
 
     def _recharger_playlists(self):
         """Les fichiers ont changé (nouvel épisode de podcast) : on relit les playlists."""
@@ -333,6 +348,7 @@ class Lecteur:
     def _basculer_hors_ligne(self):
         """Spotify s'est arrêté faute d'Internet : on propose sa musique hors ligne."""
         print("Spotify arrêté sans Internet : passage aux playlists du lecteur", flush=True)
+        self.signaux.fin("hors_ligne")
         idx = next((i for i, p in enumerate(self.playlists) if p.get("source") == "local"), None)
         if idx is not None:
             self.sel_playlist = idx
@@ -446,6 +462,7 @@ class Lecteur:
                   "-> retour à sa musique" if elle_ecoutait else "-> pause", flush=True)
             self.soloist.commande("pause")
             if self.dernier_ok and elle_ecoutait:
+                self.signaux.action("protection")   # ce n'est pas elle qui change de titre
                 self._jouer(*self.dernier_ok)
 
     def _titre_connu(self, contexte, titre):
@@ -562,6 +579,10 @@ class Lecteur:
         self.local["duree"] = etat["duree"] or self.local["duree"]
         if self.local["joue"] and not etat["joue"]:
             # Il devait jouer et il s'est arrêté : le fichier est fini, on passe au suivant.
+            # La fin du titre compte comme entendue. Le lecteur audio du Mac annonce la position 0
+            # à la fin : on donne la durée. (Un arrêt au milieu du fichier serait vu comme un saut.)
+            titre = self._titre_pour_signaux()
+            self.signaux.suivre(dict(titre, position=titre["duree"]), t)
             self.positions.pop(self.local["uri"], None)
             self._ecrire_positions()
             self.local["position"] = 0.0
@@ -635,6 +656,9 @@ class Lecteur:
     def _tick(self, t):
         self._suivre_local(t)
         self._suivre_selection(t)
+        if t >= self.prochain_signal:
+            self.prochain_signal = t + SUIVI_SIGNAUX
+            self.signaux.suivre(self._titre_pour_signaux(), t)
         if "X" in self.appuis and "Y" in self.appuis:
             debut = max(self.appuis["X"], self.appuis["Y"])
             if t - debut >= CONFIGURATION and "X" not in self.consommes:
@@ -666,6 +690,7 @@ class Lecteur:
                 continue
             elif nom in ("A", "B") and self.ecran == "lecture" and d >= APPUI_LONG:
                 self.consommes.add(nom)
+                self.signaux.action("precedent" if nom == "A" else "suivant")
                 self._sauter(-1 if nom == "A" else 1)
             elif nom in ("A", "B") and self.ecran == "titres" and d >= APPUI_LONG:
                 self.consommes.add(nom)
@@ -715,6 +740,7 @@ class Lecteur:
                 self.sel_titre = (self.sel_titre + 1) % len(titres)
             elif nom == "X" and titres:
                 playlist = self.playlists[self.ouverte]
+                self.signaux.action("choix")
                 if playlist.get("source") == "local":
                     if self._jouer_local(self.ouverte, self.sel_titre):
                         self.ecran = "lecture"
@@ -858,6 +884,7 @@ class Lecteur:
                 # Elle n'a pas changé de titre entre-temps, et le lecteur n'est pas en veille.
                 if self._titre_en_cours() == uri and self.ecran != "veille":
                     self.suivi_selection = (uri, contexte, time.monotonic() + SUIVI_SELECTION)
+                    self.signaux.action("naime_pas")   # pas un titre passé : l'avis est déjà noté
                     self._sauter(1)
             threading.Timer(1.2, lambda: self.q.put(("appel", suivant))).start()
 
@@ -922,6 +949,7 @@ class Lecteur:
         self.allume = False
         self._sale = True
         self.podcasts.suspendre()   # aucune nouvelle vérification de podcast en veille
+        self.signaux.garder()      # la veille est une pause : l'écoute continue au réveil
         self.wifi_attente = time.monotonic() + self._minutes("attente_podcasts", ATTENTE_PODCASTS)
         self._wifi_en_veille(time.monotonic())
 
@@ -970,6 +998,43 @@ class Lecteur:
             fait.set()
         self.q.put(("appel", lire))
         return resultat.get("proteges") if fait.wait(5) else None
+
+    # Signaux d'écoute (pour les parents : rien ne change sur son écran)
+
+    def _titre_pour_signaux(self):
+        """Le titre en cours (en lecture ou en pause), pour les signaux ; None sinon."""
+        if self.source == "local" and self.local:
+            playlist = self._playlist_par_uri(self.local["playlist"])
+            titres = playlist["titres"] if playlist else []
+            nom = titres[self.local["index"]]["nom"] if self.local["index"] < len(titres) else None
+            return {"uri": self.local["uri"], "nom": nom, "playlist": playlist["nom"] if playlist else None,
+                    "position": self.local["position"] or 0.0, "duree": self.local["duree"] or 0.0,
+                    "joue": self.local["joue"]}
+        if self.source == "spotify" and self.etat.get("is_active"):
+            lecture = self._vue_lecture_spotify()   # seulement sa musique (playlists autorisées)
+            if lecture:
+                playlist = self._playlist_par_uri(self._contexte())
+                return {"uri": self._item_uri(), "nom": lecture["nom"],
+                        "playlist": playlist["nom"] if playlist else None,
+                        "position": lecture["position_ms"] / 1000, "duree": lecture["duree_ms"] / 1000,
+                        "joue": not lecture["en_pause"]}
+        return None
+
+    def _presents(self):
+        """Les titres encore dans ses playlists : titre -> {"nom", "playlist"}."""
+        return {t["uri"]: {"nom": t["nom"], "playlist": p["nom"]} for p in list(self.playlists) for t in p["titres"]}
+
+    def _suggestions(self):
+        """Titres que les parents pourraient retirer, avec leur raison (site parents, étape 3e)."""
+        try:
+            return [{"nom": s["nom"], "playlist": s["playlist"], "raison": s["raison"]}
+                    for s in self.signaux.suggestions(dict(self.avis), self._presents())]
+        except RuntimeError:   # l'état change dans l'autre fil : on réessaiera au prochain appel
+            return []
+
+    def _signaux_recents(self):
+        return [{"signal": ev["signal"], "nom": ev.get("nom"), "jour": ev.get("jour"),
+                 "entendu_s": ev.get("entendu_s")} for ev in self.signaux.recents(5)]
 
     # Petites aides
 

@@ -44,6 +44,8 @@ _creation = threading.Lock()    # config.LOCAL est commun : on crée un lecteur 
 
 class FauxSoloist:
     """Remplace lecteur.soloist.Soloist : pas de réseau, mêmes messages que le vrai."""
+    DUREE_MS = 200000   # durée de chaque titre
+    VITESSE = 1.0       # lecture accélérée (essais des signaux d'écoute)
 
     def __init__(self, adresse, sur_evenement):
         self.sur_evenement = sur_evenement
@@ -53,17 +55,35 @@ class FauxSoloist:
         self.status = "paused"
         self.contexte = None
         self.index = 0
+        self.position_ms, self.horodatage = 0.0, time.time() * 1000
         threading.Timer(0.05, self._connexion).start()
+
+    # Position : elle avance quand le titre joue, comme dans les messages du vrai Soloist
+
+    def _pos(self):
+        avance = (time.time() * 1000 - self.horodatage) * self.VITESSE if self.status == "playing" else 0
+        return min(self.DUREE_MS, self.position_ms + avance)
+
+    def _caler(self, position_ms=None):
+        self.position_ms = self._pos() if position_ms is None else position_ms
+        self.horodatage = time.time() * 1000
+
+    def _position(self):
+        return {"position_ms": int(self._pos()), "timestamp_ms": int(time.time() * 1000),
+                "speed": self.VITESSE if self.status == "playing" else 0}
+
+    def _envoyer_position(self):
+        self.sur_evenement({"type": "position_sync", "position": self._position()})
 
     def _item(self):
         return {"uri": TITRES_SPOTIFY[self.index],
                 "decorations": {"identity": {"name": f"Titre {self.index + 1}"},
-                                "playback": {"duration_ms": 200000}}}
+                                "playback": {"duration_ms": self.DUREE_MS}}}
 
     def _etat(self):
         ev = {"type": "playback_state", "status": self.status, "volume": self.volume,
               "is_active": True, "options": {"shuffle": False, "repeat": "context"},
-              "position": {"position_ms": 0}}
+              "position": self._position()}
         if self.contexte:
             ev["context"] = {"uri": self.contexte}
             ev["item"] = self._item()
@@ -84,18 +104,30 @@ class FauxSoloist:
             self.volume = champs["volume"]
             self.sur_evenement({"type": "volume_changed", "volume": self.volume})
         elif nom in ("pause", "play"):
+            self._caler()
             self.status = "paused" if nom == "pause" else "playing"
             self.sur_evenement({"type": "playback_changed", "status": self.status})
+            self._envoyer_position()
+        elif nom == "skip_prev" and self._pos() > 3000:
+            self._caler(0)                 # comme Spotify : d'abord le début du titre
+            self._envoyer_position()
         elif nom in ("skip_next", "skip_prev"):
             self.index = (self.index + (1 if nom == "skip_next" else -1)) % len(TITRES_SPOTIFY)
+            self._caler(0)
             self.sur_evenement({"type": "track_changed", "item": self._item()})
+            self._envoyer_position()
         elif nom == "activate":
             self.sur_evenement({"type": "device_changed", "is_active": True})
 
     def demarrer(self, contexte, titre_uri):
-        """Appelé par la fausse API Web : la playlist démarre au titre demandé."""
+        """Appelé par la fausse API Web : la playlist démarre au titre demandé, après les
+        commandes déjà envoyées (comme le vrai Soloist, qui les traite dans l'ordre)."""
+        threading.Timer(0.1, self._demarrer, (contexte, titre_uri)).start()
+
+    def _demarrer(self, contexte, titre_uri):
         self.contexte = contexte
         self.index = TITRES_SPOTIFY.index(titre_uri) if titre_uri in TITRES_SPOTIFY else 0
+        self._caler(0)
         self.status = "playing"
         self.sur_evenement(self._etat())
 
@@ -106,28 +138,44 @@ class FauxSoloist:
 
     def jouer_ailleurs(self, contexte, index=0):
         """Le téléphone d'un parent lance une playlist sur le lecteur."""
+        self._caler(0)
         self.contexte, self.index, self.status = contexte, index, "playing"
         self.sur_evenement(self._etat())
 
     def pause_ailleurs(self):
         """Spotify s'arrête sans que le lecteur l'ait demandé (téléphone, coupure)."""
+        self._caler()
         self.status = "paused"
         self.sur_evenement({"type": "playback_changed", "status": "paused"})
+        self._envoyer_position()
+
+    def fin_du_titre(self):
+        """Le titre se termine normalement : Spotify passe au suivant tout seul."""
+        self.index = (self.index + 1) % len(TITRES_SPOTIFY)
+        self._caler(0)
+        self.status = "playing"
+        self.sur_evenement({"type": "track_changed", "item": self._item()})
+        self._envoyer_position()
 
 
 class FauxJoueur:
-    """Lecteur de fichiers sans son : la position avance avec l'horloge."""
+    """Lecteur de fichiers sans son : la position avance avec l'horloge, puis il s'arrête à la fin."""
     DUREE = 600.0
+    DUREES = {}         # chemin -> durée, pour les essais qui en ont besoin
+    VITESSE = 1.0       # lecture accélérée (essais des signaux d'écoute)
 
     def __init__(self):
         self.chemin, self.position, self.debut, self.joue, self.niveau = None, 0.0, 0.0, False, None
+        self.duree = self.DUREE
 
     def _position(self):
-        return self.position + (time.monotonic() - self.debut if self.joue else 0.0)
+        avance = (time.monotonic() - self.debut) * self.VITESSE if self.joue else 0.0
+        return min(self.duree, self.position + avance)
 
     def ouvrir(self, chemin, position=0.0, volume=1.0):
         self.chemin, self.position, self.joue, self.niveau = chemin, position, False, volume
-        return self.DUREE
+        self.duree = self.DUREES.get(str(chemin), self.DUREE)
+        return self.duree
 
     def jouer(self):
         if not self.joue:
@@ -146,7 +194,9 @@ class FauxJoueur:
         self.niveau = v
 
     def etat(self):
-        return {"position": self._position(), "duree": self.DUREE, "joue": self.joue}
+        if self.joue and self._position() >= self.duree:
+            self.position, self.joue = 0.0, False       # fin du fichier : position 0, comme le vrai lecteur du Mac
+        return {"position": self._position(), "duree": self.duree, "joue": self.joue}
 
 
 class Sortie:
