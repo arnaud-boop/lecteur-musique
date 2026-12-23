@@ -70,6 +70,30 @@ A en haut à gauche, B en bas à gauche, X en haut à droite, Y en bas à droite
   affiche sous l'écran l'état de la veille et du Wi-Fi. La version du Pi viendra à
   l'étape 6. L'arrêt complet n'est pas encore codé.
 
+## Signaux d'écoute
+
+Pour savoir quels titres ne lui plaisent plus, même si elle ne le dit pas avec « je n'aime
+pas ». Le lecteur ne retire jamais rien tout seul, et rien ne change sur son écran : les
+suggestions seront montrées aux parents dans le site.
+
+- Titre passé : elle change de titre elle-même (boutons du lecteur) après 3 à 30 s
+  d'écoute. En dessous de 3 s, rien n'est compté. Ne comptent pas : la fin normale d'un
+  titre, le saut après « je n'aime pas », la veille, le passage aux fichiers hors ligne, un
+  changement fait depuis un téléphone, un retour à sa musique décidé par les protections.
+  La veille compte comme une pause : au réveil, l'écoute continue (si le lecteur s'éteint
+  pendant la veille, elle se termine sans signal).
+- Écoute complète : au moins 90 % du titre entendu, en comptant les parties différentes
+  (une pause ne compte pas). Pour une longue histoire (6 min et plus), les morceaux
+  s'additionnent d'une fois sur l'autre, même après un redémarrage.
+- Réécoute : elle relance elle-même (X sur le titre, ou A maintenu) un titre déjà écouté
+  en entier le même jour. Une playlist qui tourne en boucle ne compte pas.
+- Suggestion à retirer : un titre dont le dernier avis est « je n'aime pas », ou passé
+  3 fois sur au moins 2 jours différents sans écoute complète entre-temps. Jamais un titre
+  qui a un cœur, et seulement des titres encore présents dans ses playlists.
+- Fichiers : `local/signaux.jsonl` (une ligne par signal) et `local/avancement.json`
+  (morceaux entendus des longues histoires). Le simulateur montre les derniers signaux et
+  les suggestions sous l'écran, et dans `/etat`.
+
 ## Protections
 
 - Seules les playlists de `local/lecteur.json` peuvent jouer. Tout autre contenu
@@ -138,6 +162,7 @@ Chaque podcast devient une playlist hors ligne, par exemple pour l'avion.
   (mpv sur le Pi, AVFoundation sur le Mac).
 - `lecteur/podcasts.py` : téléchargement automatique des podcasts.
 - `lecteur/reseau.py` : le lecteur a-t-il Internet ?
+- `lecteur/signaux.py` : signaux d'écoute et suggestions pour les parents.
 - `lecteur/wifi.py` : Wi-Fi coupé en veille (simulé sur le Mac).
 - `lecteur/spotify_web.py` : connexion à l'API Web de Spotify (méthode PKCE,
   sans secret). Première connexion : `python3 lecteur/spotify_web.py`
@@ -148,8 +173,10 @@ Chaque podcast devient une playlist hors ligne, par exemple pour l'avion.
   sur un petit serveur local, sans Internet et sans toucher au dossier `local/`.
 - `outils/essai_3f.py` : essais automatiques de la veille (étape 3f), avec des durées
   raccourcies.
+- `outils/essai_3d.py` : essais automatiques des signaux d'écoute (étape 3d), avec une
+  date simulée et une lecture accélérée.
 - `outils/essais_communs.py` : faux Soloist, faux lecteur de fichiers, faux serveur de
-  podcasts et lancement des groupes d'essais en même temps, pour les trois essais.
+  podcasts et lancement des groupes d'essais en même temps, pour les essais.
 
 ## Fichiers locaux (jamais dans Git)
 
@@ -162,6 +189,8 @@ Le dossier `local/` est ignoré par Git. Il contient :
 - `volume.json` : le dernier volume qu'elle a choisi
 - `journal.jsonl` : les « j'aime », les « je n'aime pas » et les avis retirés (le
   dernier avis d'un titre compte)
+- `signaux.jsonl` : les signaux d'écoute (titre passé, écoute complète, réécoute)
+- `avancement.json` : les morceaux déjà entendus des longues histoires
 - `positions.json` : où elle en est dans les longues histoires
 - `musique/` : les fichiers audio hors ligne, dont les podcasts téléchargés
 - `cache/` : playlists et images gardées pour aller plus vite

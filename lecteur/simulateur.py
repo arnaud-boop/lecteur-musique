@@ -50,6 +50,8 @@ PAGE = """<!doctype html>
   <div class="etat" id="etat"></div>
   <div class="temps" id="temps" title="Simulateur seulement : le lecteur n'affiche ni le temps ni le volume en chiffres"></div>
   <div class="temps" id="veille" title="Simulateur seulement : le Wi-Fi est simulé, celui du Mac ne change pas"></div>
+  <div class="temps" id="signaux" title="Simulateur seulement : pour les parents, jamais sur l'écran du lecteur"></div>
+  <div class="temps" id="suggestions"></div>
   <div class="essais"><label><input type="checkbox" id="hors-ligne"> Simuler une coupure d'Internet</label></div>
   <p class="aide">Clique sur les boutons ou utilise les touches <b>A</b>, <b>B</b>, <b>X</b> et <b>Y</b> du clavier.
   Maintiens un bouton pour un appui long.<br>
@@ -62,7 +64,9 @@ PAGE = """<!doctype html>
   Partout : <b>Y</b> 3 s pour éteindre, puis <b>Y</b> 2 s pour rallumer ; <b>X</b> et <b>Y</b> ensemble 5 s
   pour la configuration.<br>
   Veille automatique : 30 min sans musique ni appui, ou 2 h de musique sans appui. En veille, le Wi-Fi
-  (simulé) est coupé, après la fin des téléchargements de podcasts.</p>
+  (simulé) est coupé, après la fin des téléchargements de podcasts.<br>
+  Signaux d'écoute (titre passé, écoute complète, réécoute) et suggestions pour les parents : affichés
+  ici seulement, jamais sur l'écran du lecteur.</p>
 <script>
   const img = document.getElementById('ecran');
   const etat = document.getElementById('etat');
@@ -104,6 +108,9 @@ PAGE = """<!doctype html>
   // veille et Wi-Fi (simulé).
   const temps = document.getElementById('temps');
   const veille = document.getElementById('veille');
+  const signaux = document.getElementById('signaux');
+  const suggestions = document.getElementById('suggestions');
+  const noms = { passe: 'passé', complete: 'complet', reecoute: 'réécouté' };
   const mmss = s => { s = Math.max(0, Math.floor(s)); return Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0'); };
   setInterval(() => {
     fetch('/etat').then(r => r.json()).then(e => {
@@ -114,6 +121,11 @@ PAGE = """<!doctype html>
                            + (e.podcasts_en_cours ? ', podcasts en cours de téléchargement' : '');
       enVeille = e.veille;
       majEtat();
+      signaux.textContent = 'Signaux : ' + (e.signaux.length ? e.signaux.slice().reverse().map(x =>
+        noms[x.signal] + ' « ' + x.nom + ' »' + (x.entendu_s != null ? ' (' + Math.round(x.entendu_s) + ' s)' : '')
+      ).join(', ') : 'aucun');
+      suggestions.textContent = 'Suggestions à retirer : ' + (e.suggestions.length ? e.suggestions.map(x =>
+        '« ' + x.nom + ' » (' + x.raison + ')').join(', ') : 'aucune');
     }).catch(() => { temps.textContent = ''; veille.textContent = ''; });
   }, 1000);
   const caseHorsLigne = document.getElementById('hors-ligne');
