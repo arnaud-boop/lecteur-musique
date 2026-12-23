@@ -129,6 +129,7 @@ class Lecteur:
         self.fichier_positions = config.LOCAL / "positions.json"
         self.positions = self._lire_positions()
         self.prochain_suivi = 0.0
+        self.pannes_joueur = 0      # suivis de suite sans réponse du lecteur audio
         self.prochain_signal = 0.0
 
         # Signaux d'écoute (titres passés, écoutes complètes) : pour les parents seulement
@@ -574,7 +575,9 @@ class Lecteur:
         self.prochain_suivi = t + SUIVI_LOCAL
         etat = self.joueur.etat()
         if etat is None:
+            self._relancer_local()
             return
+        self.pannes_joueur = 0
         self.local["position"] = etat["position"]
         self.local["duree"] = etat["duree"] or self.local["duree"]
         if self.local["joue"] and not etat["joue"]:
@@ -589,6 +592,26 @@ class Lecteur:
             self._sauter_local(1)
         elif etat["joue"]:
             self._sauver_position()
+        self._sale = True
+
+    def _relancer_local(self):
+        """Le lecteur audio ne répond plus alors qu'il devait jouer (il s'est arrêté tout seul) :
+        on rouvre le fichier au même endroit. Après 3 essais, on se met en pause."""
+        if not self.local["joue"]:
+            return
+        self.pannes_joueur += 1
+        if self.pannes_joueur < 3:          # un silence d'une seconde peut être normal
+            return
+        playlist = self._playlist_par_uri(self.local["playlist"])
+        chemin = next((t["chemin"] for t in playlist["titres"] if t["uri"] == self.local["uri"]), None) \
+            if playlist else None
+        print("Lecteur audio arrêté : nouvelle tentative", flush=True)
+        if chemin and self.joueur.ouvrir(chemin, self.local["position"], self.volume / 100) is not None:
+            self.joueur.jouer()
+            self.pannes_joueur = 0
+        elif self.pannes_joueur >= 5:
+            self.local["joue"] = False
+            self._sauver_position(forcer=True)
         self._sale = True
 
     def _sauver_position(self, forcer=False):

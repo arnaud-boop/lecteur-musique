@@ -167,12 +167,16 @@ class FauxJoueur:
     def __init__(self):
         self.chemin, self.position, self.debut, self.joue, self.niveau = None, 0.0, 0.0, False, None
         self.duree = self.DUREE
+        self.en_panne = self.definitive = False
 
     def _position(self):
         avance = (time.monotonic() - self.debut) * self.VITESSE if self.joue else 0.0
         return min(self.duree, self.position + avance)
 
     def ouvrir(self, chemin, position=0.0, volume=1.0):
+        if self.definitive:
+            return None
+        self.en_panne = False
         self.chemin, self.position, self.joue, self.niveau = chemin, position, False, volume
         self.duree = self.DUREES.get(str(chemin), self.DUREE)
         return self.duree
@@ -193,7 +197,13 @@ class FauxJoueur:
     def volume(self, v):
         self.niveau = v
 
+    def panne(self, definitive=False):
+        """Le lecteur audio s'arrête tout seul : il ne répond plus avant d'être rouvert."""
+        self.en_panne, self.definitive = True, definitive
+
     def etat(self):
+        if self.en_panne:
+            return None
         if self.joue and self._position() >= self.duree:
             self.position, self.joue = 0.0, False       # fin du fichier : position 0, comme le vrai lecteur du Mac
         return {"position": self._position(), "duree": self.duree, "joue": self.joue}

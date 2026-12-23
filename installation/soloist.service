@@ -1,0 +1,22 @@
+# Service du compte « lecteur » : copié dans /etc/systemd/user par installer.sh.
+# La clé API n'est pas ici : elle est enregistrée une fois dans /donnees/soloist avec
+# « soloist setup-api-key ». Une clé donnée dans une commande serait visible dans la liste
+# des programmes.
+[Unit]
+Description=Spotify Soloist
+ConditionUser=lecteur
+Wants=pipewire.service wireplumber.service
+After=pipewire.service wireplumber.service
+StartLimitIntervalSec=0
+
+[Service]
+# Fichiers lisibles par le seul compte lecteur (Soloist les crée sinon lisibles par tous)
+UMask=0077
+ExecStart=/usr/local/bin/soloist --device-name Lecteur --data-dir /donnees/soloist --cache-dir /donnees/soloist-cache --cache-size 500 --ws 127.0.0.1:9090
+Restart=always
+RestartSec=5
+# Code 10 : cette version de Soloist a expiré. La relancer ne sert à rien.
+RestartPreventExitStatus=10
+
+[Install]
+WantedBy=default.target
