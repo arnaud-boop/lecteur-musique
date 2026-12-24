@@ -97,7 +97,7 @@ etape "Lecteur"
 nouveau=$(mktemp -d "$(dirname "$CODE")/.lecteur-nouveau.XXXXXX")
 trap 'rm -r "$nouveau" 2>/dev/null || true' EXIT
 install -d -m 755 "$nouveau/lecteur"
-install -m 644 "$SOURCE"/lecteur/*.py "$SOURCE"/lecteur/*.js "$nouveau/lecteur/"
+install -m 644 "$SOURCE"/lecteur/*.py "$SOURCE"/lecteur/*.js "$SOURCE"/lecteur/version.txt "$nouveau/lecteur/"
 ln -s "$DONNEES/lecteur" "$nouveau/local"        # le dossier local/ du lecteur
 python3 -m compileall -q "$nouveau/lecteur"      # fait ici : le lecteur ne pourra pas écrire dans son dossier
 chmod 755 "$nouveau"

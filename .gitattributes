@@ -1,2 +1,5 @@
 # Auto detect text files and perform LF normalization
 * text=auto
+
+# « git archive » y écrit le numéro et la date du commit : c'est la version affichée par le Pi.
+lecteur/version.txt export-subst

@@ -10,6 +10,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from PIL import Image
 
+from .etat import en_texte
+
 PAGE = """<!doctype html>
 <html lang="fr">
 <head>
@@ -68,6 +70,7 @@ PAGE = """<!doctype html>
   <div class="temps" id="veille" title="Simulateur seulement : le Wi-Fi est simulé, celui du Mac ne change pas"></div>
   <div class="temps" id="signaux" title="Simulateur seulement : pour les parents, jamais sur l'écran du lecteur"></div>
   <div class="temps" id="suggestions"></div>
+  <div class="temps" id="depot" title="Simulateur seulement : échange avec le dépôt privé des parents"></div>
   <p class="aide">Clique sur les boutons ou utilise les touches <b>A</b>, <b>B</b>, <b>X</b> et <b>Y</b> du clavier.
   Maintiens un bouton pour un appui long.<br>
   Liste des titres : <b>A</b> maintenu 1 s : j'aime, <b>B</b> maintenu 1 s : je n'aime pas
@@ -127,6 +130,7 @@ PAGE = """<!doctype html>
   const veille = document.getElementById('veille');
   const signaux = document.getElementById('signaux');
   const suggestions = document.getElementById('suggestions');
+  const depot = document.getElementById('depot');
   const noms = { passe: 'passé', complete: 'complet', reecoute: 'réécouté' };
   const mmss = s => { s = Math.max(0, Math.floor(s)); return Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0'); };
   setInterval(() => {
@@ -149,6 +153,11 @@ PAGE = """<!doctype html>
       ).join(', ') : 'aucun');
       suggestions.textContent = 'Suggestions à retirer : ' + (e.suggestions.length ? e.suggestions.map(x =>
         '« ' + x.nom + ' » (' + x.raison + ')').join(', ') : 'aucune');
+      const d = e.depot, ilYA = s => s === null ? 'pas encore' : s < 90 ? 'il y a ' + s + ' s' : 'il y a ' + Math.round(s / 60) + ' min';
+      depot.textContent = 'Dépôt privé : ' + (!d.cle ? 'pas de clé' : 'réglages lus : ' + ilYA(d.lu_il_y_a_s)
+        + ', état déposé : ' + ilYA(d.depose_il_y_a_s))
+        + (d.refuses.length ? ', refusés : ' + d.refuses.map(r => r.reglage + ' (' + r.raison + ')').join(' ; ') : '')
+        + (d.probleme ? ' (' + d.probleme + ')' : '');
     }).catch(() => { temps.textContent = ''; veille.textContent = ''; });
   }, 1000);
   const deux = document.getElementById('deux');     // une souris ne peut pas appuyer sur deux boutons
@@ -245,6 +254,11 @@ class Simulateur:
                     self._envoyer(200, "image/png", simulateur.png)
                 elif chemin == "/flux":
                     self._flux()
+                elif chemin == "/etat-parents" and simulateur.lecteur:
+                    # Ce que le lecteur dépose dans le dépôt privé : pour le lire avant de l'envoyer.
+                    etat = simulateur.lecteur.etat_pour_parents()
+                    corps = en_texte(etat).encode() if etat else b"{}"
+                    self._envoyer(200, "application/json; charset=utf-8", corps)
                 elif chemin == "/etat" and simulateur.lecteur:
                     corps = json.dumps(simulateur.lecteur.resume(), ensure_ascii=False).encode()
                     self._envoyer(200, "application/json; charset=utf-8", corps)
