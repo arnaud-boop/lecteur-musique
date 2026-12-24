@@ -404,6 +404,13 @@ class Groupe:
 
 # Faux serveur de podcasts
 
+class ServeurHTTP(ThreadingHTTPServer):
+    """Les groupes démarrent tous ensemble : avec les 5 connexions en attente permises par
+    défaut, une demande pouvait être rejetée et un essai échouer par hasard."""
+    request_queue_size = 128
+    daemon_threads = True
+
+
 class Serveur:
     """Petit serveur HTTP local. routes : chemin -> {"corps", "type", "lent", "coupure",
     "redirection"}. Il note chaque requête (chemin, User-Agent)."""
@@ -448,8 +455,7 @@ class Serveur:
                     pass
                 self.close_connection = True
 
-        self.http = ThreadingHTTPServer(("127.0.0.1", 0), Requete)
-        self.http.daemon_threads = True
+        self.http = ServeurHTTP(("127.0.0.1", 0), Requete)
         threading.Thread(target=self.http.serve_forever, daemon=True).start()
         self.base = f"http://127.0.0.1:{self.http.server_port}"
 

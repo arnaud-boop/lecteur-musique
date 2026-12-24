@@ -1,0 +1,26 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src https://api.github.com; base-uri 'none'; form-action 'none'; require-trusted-types-for 'script'">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<meta name="referrer" content="no-referrer">
+<meta name="color-scheme" content="light dark">
+<meta name="theme-color" content="#f3f4fa" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#121626" media="(prefers-color-scheme: dark)">
+<title>Lecteur musique</title>
+<link rel="icon" href="icone.svg?v=1" type="image/svg+xml">
+<link rel="stylesheet" href="style.css?v=1">
+<script src="podcasts.js?v=1" defer></script>
+<script src="regles.js?v=1" defer></script>
+<script src="github.js?v=1" defer></script>
+<script src="site.js?v=1" defer></script>
+</head>
+<body>
+<header><h1>Lecteur musique</h1><nav id="onglets" aria-label="Pages" hidden></nav></header>
+<main id="page"><noscript>Ce site a besoin de JavaScript.</noscript></main>
+<div id="barre" hidden></div>
+<p id="annonce" class="invisible" role="status" aria-live="polite"></p>
+</body>
+</html>
