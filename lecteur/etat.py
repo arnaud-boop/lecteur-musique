@@ -73,12 +73,14 @@ class Etat:
 
     @staticmethod
     def _sans_parametres(podcast):
-        """L'adresse d'un podcast payant peut contenir un code personnel après « ? »."""
+        """L'adresse d'un podcast payant peut contenir un code personnel après « ? ». Le site sait
+        ainsi que l'adresse n'est pas entière, et ne la recopie pas dans les réglages."""
         if isinstance(podcast, dict):
-            return {**podcast, "flux": str(podcast.get("flux")).split("?")[0]}
-        return str(podcast).split("?")[0]
+            return {**podcast, "flux": Etat._sans_parametres(podcast.get("flux"))}
+        debut, code, _ = str(podcast).partition("?")
+        return debut + ("?…" if code else "")
 
-    def construire(self, vu, suggestions, refuses):
+    def construire(self, vu, suggestions, refuses, version=None):
         if self._versions is None:
             self._versions = {"lecteur": version_code(self._racine), "soloist": version_soloist()}
         etat = {
@@ -89,7 +91,10 @@ class Etat:
             "volume": vu["volume"],
             "spotify": vu["spotify"],
             "reglages": {"appliques": {**vu["reglages"], "podcasts": [
-                self._sans_parametres(p) for p in vu["reglages"]["podcasts"] or []]}, "refuses": refuses},
+                self._sans_parametres(p) for p in vu["reglages"]["podcasts"] or []]}, "refuses": refuses,
+                "version": version},
+            "contenu": {"playlists": vu["contenu"]["playlists"],
+                        "podcasts": [self._sans_parametres(p) for p in vu["contenu"]["podcasts"]]},
             "avis": vu["avis"][:AVIS_MAX],
             "signaux": [{k: ev.get(k) for k in ("moment", "signal", "titre", "nom", "playlist", "entendu_s")
                          if ev.get(k) is not None} for ev in reversed(vu["signaux"][-SIGNAUX_MAX:])],

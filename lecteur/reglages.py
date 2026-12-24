@@ -8,6 +8,7 @@ Règles :
 - un réglage absent ne change rien ;
 - une playlist peut avoir un nom affiché, choisi par les parents. Un nom faux est ignoré seul :
   la playlist reste, avec son nom de Spotify ;
+- un mot inconnu dans une playlist ou un podcast est ignoré seul, et signalé ;
 - une raison ne répète jamais la valeur reçue ;
 - les bons réglages sont gardés dans local/reglages_recus.json, pour les redémarrages sans
   Internet. local/lecteur.json n'est jamais réécrit.
@@ -15,15 +16,19 @@ Règles :
 import json
 import os
 import re
-from urllib.parse import urlsplit
 
 FICHIER_RECUS = "reglages_recus.json"
 FICHIER_DEPOT = "reglages.json"     # son nom dans le dépôt
 FORME_PLAYLIST = re.compile(r"spotify:playlist:[A-Za-z0-9]{22}")
 FORME_CLE = re.compile(r"[a-z0-9_]{1,40}")
+FORME_VERSION = re.compile(r"[0-9a-f]{40}")
+# La même forme que dans docs/regles.js : le site et le lecteur acceptent les mêmes adresses.
+FORME_FLUX = re.compile(r"https://[a-z0-9_-]+(\.[a-z0-9_-]+)+(:\d{1,5})?([/?#][!-~]*)?", re.IGNORECASE | re.ASCII)
+FORME_HTTP = re.compile(r"http://[!-~]*", re.IGNORECASE)
 NOM_MAX = 60                        # caractères du nom affiché d'une playlist ou d'un podcast
 PLAYLISTS_MAX = 50
 PODCASTS_MAX = 30
+FLUX_MAX = 1000                     # caractères de l'adresse d'un podcast
 REFUS_MAX = 15                      # au plus 15 réglages refusés dans l'état
 
 
@@ -64,6 +69,12 @@ def _nom(valeur):
     return nom or None
 
 
+def _mots_inconnus(element, connus, signaler, quoi):
+    """Une faute de frappe (« Nom »), ou un mot d'une version plus récente du lecteur."""
+    if any(mot not in connus for mot in element):
+        signaler(f"{quoi} : mot inconnu ignoré (mots possibles : {' et '.join(connus)})")
+
+
 def _playlists(valeur, signaler):
     """Une playlist : son adresse, ou {"adresse", "nom"} avec un nom affiché."""
     resultat = {}
@@ -71,6 +82,8 @@ def _playlists(valeur, signaler):
         adresse, nom = (playlist.get("adresse"), playlist.get("nom")) if isinstance(playlist, dict) else (playlist, None)
         if not isinstance(adresse, str) or not FORME_PLAYLIST.fullmatch(adresse):
             raise Faux(f"adresse n° {i} : la forme attendue est spotify:playlist: suivi de 22 lettres et chiffres")
+        if isinstance(playlist, dict):
+            _mots_inconnus(playlist, ("adresse", "nom"), signaler, f"playlist n° {i}")
         if adresse in resultat:
             continue                        # déjà là : elle garde sa première place
         try:
@@ -85,17 +98,10 @@ def _playlists(valeur, signaler):
 
 
 def _flux(adresse, i):
-    if not isinstance(adresse, str) or not adresse.isascii() or not adresse.isprintable() or " " in adresse \
-            or len(adresse) > 1000:
-        raise Faux(f"podcast n° {i} : adresse de flux illisible")
-    try:
-        parties = urlsplit(adresse)
-        hote, compte = parties.hostname, parties.username
-        parties.port
-    except ValueError:
-        raise Faux(f"podcast n° {i} : adresse de flux illisible") from None
-    if parties.scheme != "https" or not hote or "." not in hote or compte is not None:
+    if isinstance(adresse, str) and FORME_HTTP.fullmatch(adresse):
         raise Faux(f"podcast n° {i} : une adresse https:// est attendue")
+    if not isinstance(adresse, str) or len(adresse) > FLUX_MAX or not FORME_FLUX.fullmatch(adresse):
+        raise Faux(f"podcast n° {i} : adresse de flux illisible")
     return adresse
 
 
@@ -108,6 +114,7 @@ def _podcasts(valeur, signaler):
                 nom = _nom(podcast.get("nom"))
             except Faux as e:
                 raise Faux(f"podcast n° {i} : {e}") from None
+            _mots_inconnus(podcast, ("flux", "nom"), signaler, f"podcast n° {i}")
             podcast = {"flux": flux, "nom": nom} if nom else flux
         else:
             flux = podcast = _flux(podcast, i)
@@ -167,7 +174,7 @@ def lire_octets(octets):
 # Copie locale
 
 def charger(dossier):
-    """Renvoie {"valeurs", "refuses", "etag"} de la dernière lecture. Les valeurs sont contrôlées
+    """Renvoie {"valeurs", "refuses", "etag", "version"} de la dernière lecture. Les valeurs sont contrôlées
     de nouveau : le fichier peut être abîmé, ou venir d'une ancienne version du lecteur.
     Sans etag, la première lecture est complète : une mise à jour du lecteur peut accepter
     un réglage que l'ancienne version refusait."""
@@ -175,16 +182,21 @@ def charger(dossier):
         donnees = json.loads((dossier / FICHIER_RECUS).read_text(encoding="utf-8"))
         valeurs, faux = controler(donnees["valeurs"])
         refuses = [{"reglage": str(r["reglage"])[:40], "raison": str(r["raison"])[:200]} for r in donnees["refuses"]]
-        etag = donnees["etag"] if isinstance(donnees["etag"], str) and not faux and not refuses else None
-        return {"valeurs": valeurs, "refuses": refuses[:REFUS_MAX], "etag": etag}
+        version = donnees.get("version")
+        if not isinstance(version, str) or not FORME_VERSION.fullmatch(version):
+            version = None
+        etag = donnees["etag"] if isinstance(donnees["etag"], str) and version and not faux and not refuses else None
+        return {"valeurs": valeurs, "refuses": refuses[:REFUS_MAX], "etag": etag, "version": version}
     except (OSError, ValueError, KeyError, TypeError):
-        return {"valeurs": {}, "refuses": [], "etag": None}
+        return {"valeurs": {}, "refuses": [], "etag": None, "version": None}
 
 
-def garder(dossier, valeurs, refuses, etag):
+def garder(dossier, valeurs, refuses, etag, version):
+    """version : l'empreinte du fichier lu. Le site des parents la compare à celle du dépôt."""
     tmp = dossier / (FICHIER_RECUS + ".tmp")
     with open(tmp, "w", encoding="utf-8") as f:
-        json.dump({"valeurs": valeurs, "refuses": refuses, "etag": etag}, f, ensure_ascii=False, indent=1)
+        json.dump({"valeurs": valeurs, "refuses": refuses, "etag": etag, "version": version},
+                  f, ensure_ascii=False, indent=1)
         f.flush()
         os.fsync(f.fileno())        # une coupure de courant ne doit pas laisser un fichier vide
     tmp.replace(dossier / FICHIER_RECUS)

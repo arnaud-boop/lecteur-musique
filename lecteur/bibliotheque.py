@@ -4,7 +4,7 @@
   manque, le lecteur affiche la dernière version connue.
 - Playlists du lecteur (hors ligne) : un dossier par playlist dans le dossier de
   musique. Le nom du dossier est le nom affiché, cover.jpg sert de pochette, et
-  les fichiers sont joués dans l'ordre de leur nom.
+  les fichiers sont joués dans l'ordre de leur nom. Un podcast affiche son titre.
 """
 import hashlib
 import json
@@ -47,15 +47,17 @@ def _nom_affiche(nom_fichier):
     return base.replace("_", " ").strip()
 
 
-def _episodes_podcast(sous):
-    """Épisodes téléchargés par le lecteur (fichier .podcast.json, voir podcasts.py) :
-    nom du fichier -> infos, du plus récent au plus ancien. Vide pour un dossier des parents."""
+def _podcast(sous):
+    """Ce que le lecteur a téléchargé dans ce dossier (fichier .podcast.json, voir podcasts.py) :
+    ({"flux", "retire", "titre"}, {nom du fichier -> infos, du plus récent au plus ancien}).
+    Vides pour un dossier des parents."""
     try:
         manif = json.loads((sous / ".podcast.json").read_text(encoding="utf-8"))
         episodes = sorted(manif["episodes"].values(), key=lambda ep: -(ep.get("date") or 0))
-        return {ep["fichier"]: ep for ep in episodes}
+        infos = {"flux": manif["flux"], "retire": manif.get("retire") is not None, "titre": manif.get("titre")}
+        return infos, {ep["fichier"]: ep for ep in episodes}
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
-        return {}
+        return {}, {}
 
 
 def charger_locales(dossier):
@@ -79,7 +81,7 @@ def charger_locales(dossier):
         if not fichiers:
             continue
         pochette = next((str(contenu[n]) for n in POCHETTES if n in contenu), None)
-        episodes = _episodes_podcast(sous)
+        podcast, episodes = _podcast(sous)
         if episodes:
             rang = {nom: i for i, nom in enumerate(episodes)}
             fichiers.sort(key=lambda f: (0, rang[f.name]) if f.name in rang else (1, 0))
@@ -100,9 +102,10 @@ def charger_locales(dossier):
                 "duree_ms": int((ep.get("duree") or 0) * 1000),
                 "jouable": True,
                 "chemin": str(f),
+                "episode": f.name in episodes,
             })
         playlists.append({"uri": "local:" + sous.name, "nom": sous.name, "image": pochette,
-                          "titres": titres, "source": "local"})
+                          "titres": titres, "source": "local", **({"podcast": podcast} if podcast else {})})
     return playlists
 
 
@@ -113,6 +116,19 @@ def _image_adaptee(images, largeur_min):
         if (i.get("width") or 0) >= largeur_min:
             return i["url"]
     return images[-1]["url"] if images else None
+
+
+class SpotifyRefuse(RuntimeError):
+    def __init__(self, quoi, code):
+        super().__init__(f"{quoi} : réponse {code}")
+        self.code = code
+
+
+def raison_spotify(erreur):
+    """Pourquoi une playlist n'a pas été lue, pour les parents."""
+    if getattr(erreur, "code", None) in (400, 403, 404):
+        return "Spotify refuse cette playlist : elle n'existe plus, ou elle n'est ni à toi ni collaborative"
+    return "Spotify n'a pas donné cette playlist au dernier essai"
 
 
 class Bibliotheque:
@@ -136,13 +152,13 @@ class Bibliotheque:
         try:
             code, meta = api("GET", f"/playlists/{pid}", params={"fields": "name,images"})
             if code != 200:
-                raise RuntimeError(f"playlist : réponse {code}")
+                raise SpotifyRefuse("playlist", code)
             titres = []
             chemin, params = f"/playlists/{pid}/items", {"limit": 50}
             while chemin:
                 code, page = api("GET", chemin, params=params)
                 if code != 200:
-                    raise RuntimeError(f"titres : réponse {code}")
+                    raise SpotifyRefuse("titres", code)
                 for x in page.get("items", []):
                     t = x.get("item") or x.get("track") or {}
                     if not t.get("uri"):
@@ -170,9 +186,12 @@ class Bibliotheque:
             }
             fichier.write_text(json.dumps(playlist, ensure_ascii=False))
             return playlist
-        except Exception:
+        except Exception as e:
             if fichier.exists():
-                return json.loads(fichier.read_text())
+                playlist = json.loads(fichier.read_text())
+                if isinstance(e, SpotifyRefuse) and e.code in (400, 403, 404):
+                    playlist["erreur"] = raison_spotify(e)  # pas une simple coupure : les parents doivent le savoir
+                return playlist
             raise
 
     # Images (téléchargées en arrière-plan)

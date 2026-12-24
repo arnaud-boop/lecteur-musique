@@ -90,9 +90,9 @@ def connexion_github(delai=DELAI):
     return http.client.HTTPSConnection(HOTE, timeout=delai, context=ssl.create_default_context())
 
 
-def empreinte_git(texte):
-    """Le « sha » que GitHub donne à un fichier qui contient ce texte."""
-    octets = texte.encode("utf-8")
+def empreinte_git(contenu):
+    """Le « sha » que GitHub donne à un fichier qui contient ce texte ou ces octets."""
+    octets = contenu.encode("utf-8") if isinstance(contenu, str) else contenu
     return hashlib.sha1(b"blob %d\0" % len(octets) + octets).hexdigest()
 
 
@@ -120,6 +120,7 @@ class Depot:
         self.adresse = adresse
         self._cle = cle
         self._connexion = connexion
+        self.heure = None                   # (heure de GitHub, moment) à la dernière réponse
 
     def demander(self, methode, chemin="", corps=None, entetes=None, accepte=(200,)):
         """Renvoie (code, en-têtes en minuscules, octets). Lève Panne, Refus, Attente ou Conflit."""
@@ -135,6 +136,7 @@ class Depot:
             connexion.request(methode, f"/repos/{self.adresse}{chemin}", body=donnees, headers=tous)
             reponse = connexion.getresponse()
             recus = {k.lower(): v for k, v in reponse.getheaders()}
+            self._noter_heure(recus.get("date"))
             code = reponse.status
             octets = reponse.read(TAILLE_MAX + 1)
             # read(n) ne dit rien quand la connexion se coupe au milieu : on compte ce qui manque.
@@ -162,6 +164,12 @@ class Depot:
         if code >= 500:
             raise Panne(f"réponse {code}")
         raise Refus(code)
+
+    def _noter_heure(self, date):
+        try:
+            self.heure = (parsedate_to_datetime(date).timestamp(), time.monotonic())
+        except (TypeError, ValueError):
+            self.heure = None
 
     def _json(self, *args, **options):
         code, _, octets = self.demander(*args, **options)

@@ -1,4 +1,4 @@
-"""Étape 3e, partie 1 : essais automatiques de l'échange avec le dépôt privé.
+"""Étape 3e : essais automatiques de l'échange avec le dépôt privé et des podcasts retirés.
 
 Un faux GitHub tourne sur 127.0.0.1 : aucun essai n'appelle le vrai, ni en lecture ni en
 écriture. Les durées sont raccourcies. Faux Soloist, faux lecteur de fichiers, fausse clé et
@@ -22,12 +22,12 @@ import sys
 import threading
 import time
 from email.utils import formatdate
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
 
 import essais_communs as communs
-from essais_communs import TITRES_SPOTIFY, FauxPodcast, attendre
+from essais_communs import TITRES_SPOTIFY, FauxPodcast, ServeurHTTP, attendre
 from lecteur import app, cle_depot, configuration, depot, echange, podcasts, reglages, wifi
 from lecteur.etat import SIGNAUX_MAX, TAILLE_MAX, Etat, en_texte, version_code
 
@@ -55,6 +55,7 @@ class FauxGitHub:
         self.objets, self.demandes, self.depots = {}, [], []
         self.action = lambda methode, chemin: None
         self.verrou = threading.Lock()
+        self.decalage = 0       # secondes ajoutées à l'heure donnée par GitHub
         faux = self
 
         class Requete(BaseHTTPRequestHandler):
@@ -62,6 +63,9 @@ class FauxGitHub:
 
             def log_message(self, *args):
                 pass
+
+            def date_time_string(self, timestamp=None):
+                return formatdate(time.time() + faux.decalage, usegmt=True)
 
             def _repondre(self, code, corps=b"", entetes=(), couper=False):
                 self.send_response(code)
@@ -94,8 +98,7 @@ class FauxGitHub:
 
             do_GET = do_PUT = do_POST = do_DELETE = do_PATCH = _traiter
 
-        self.serveur = ThreadingHTTPServer(("127.0.0.1", 0), Requete)
-        self.serveur.daemon_threads = True
+        self.serveur = ServeurHTTP(("127.0.0.1", 0), Requete)
         self.port = self.serveur.server_address[1]
         threading.Thread(target=self.serveur.serve_forever, daemon=True).start()
         FAUX.append(self)
@@ -180,21 +183,29 @@ class Parent:
 
     def __init__(self, g, faux, appareil="simulateur", cle=CLE):
         self.faux, self.contenu, self.recus, self.en_ligne = faux, {"volume": 30}, [], True
+        self.place = (True, True)       # réglages appliqués, playlists relues
         if cle:
             depot.ecrire_cle(g.local, DEPOT, cle)
-        self.e = echange.Echange(g.local, appareil, lambda: dict(self.contenu), self.recus.append,
-                                 lambda: self.en_ligne, connexion=faux.connexion)
+        self.e = echange.Echange(g.local, appareil, self.etat, self.recus.append,
+                                 lambda: self.en_ligne, lambda: self.place, connexion=faux.connexion)
+
+    def etat(self):
+        """Comme le lecteur : la version de reglages.json et les refus sont dans l'état."""
+        lue = {"version": self.e.version, "refuses": self.e.refuses}
+        return {**self.contenu, **({"reglages": lue} if self.e.version else {})}
 
     def lire(self):
-        """Fait la lecture comme si une minute était passée, sans dépôt."""
+        """Fait la lecture comme si une minute était passée, sans dépôt : le lecteur n'a encore rien appliqué."""
         self.e._prochaine_lecture, self.e._prochain_examen = 0.0, time.monotonic() + 99
+        place, self.place = self.place, (False, False)
         self.e.tour()
+        self.place = place
 
     def deposer(self, attendre_5_min=True):
-        """Regarde l'état comme si c'était l'heure, sans lecture."""
+        """Regarde l'état comme si c'était l'heure, sans lecture. Sinon, seulement ce qui est permis avant l'heure."""
         self.e._prochaine_lecture, self.e._prochain_examen = time.monotonic() + 99, 0.0
         if attendre_5_min:
-            self.e._prochain_depot = 0.0
+            self.e._prochain_depot = self.e._pause_depot = 0.0
         self.e.tour()
 
 
@@ -251,12 +262,17 @@ def essai_reglages(g):
     g.verifier("Un fichier enregistré avec une marque invisible au début (BOM) est accepté",
                reglages.lire_octets(b'\xef\xbb\xbf{"volume": 10}') == ({"volume": 10}, []))
 
-    reglages.garder(g.local, {"volume_max": 60}, [{"reglage": "volume", "raison": "essai"}], '"e"')
+    version = "0a" * 20
+    reglages.garder(g.local, {"volume_max": 60}, [{"reglage": "volume", "raison": "essai"}], '"e"', version)
     lu = reglages.charger(g.local)
-    reglages.garder(g.local, {"volume_max": 60}, [], '"e"')
-    g.verifier("Copie locale : relue telle quelle, sans l'etag s'il y avait un refus",
-               lu == {"valeurs": {"volume_max": 60}, "refuses": [{"reglage": "volume", "raison": "essai"}], "etag": None}
-               and reglages.charger(g.local) == {"valeurs": {"volume_max": 60}, "refuses": [], "etag": '"e"'})
+    reglages.garder(g.local, {"volume_max": 60}, [], '"e"', version)
+    lu2 = reglages.charger(g.local)
+    reglages.garder(g.local, {"volume_max": 60}, [], '"e"', None)       # gardé par une ancienne version du lecteur
+    g.verifier("Copie locale : relue telle quelle, sans l'etag s'il y avait un refus ou si l'empreinte manque",
+               lu == {"valeurs": {"volume_max": 60}, "refuses": [{"reglage": "volume", "raison": "essai"}], "etag": None,
+                      "version": version}
+               and lu2 == {"valeurs": {"volume_max": 60}, "refuses": [], "etag": '"e"', "version": version}
+               and reglages.charger(g.local)["etag"] is None)
     fichier = g.local / reglages.FICHIER_RECUS
     rates = []
     for texte in ("", "{", "[]", '{"valeurs": 3, "refuses": [], "etag": null}', '{"valeurs": {}, "refuses": 3, "etag": null}'):
@@ -268,6 +284,17 @@ def essai_reglages(g):
     lu = reglages.charger(g.local)
     g.verifier("Copie locale abîmée ou modifiée : contrôlée de nouveau, et relue en entier sur GitHub",
                not rates and lu["valeurs"] == {"volume_max": 60} and lu["etag"] is None, str(lu))
+
+
+def essai_cas_communs(g):
+    """La même liste sert à outils/essai_site.mjs : le site et le lecteur ont les mêmes contrôles."""
+    cas = json.loads((Path(__file__).parent / "cas_reglages.json").read_text(encoding="utf-8"))
+    rates = []
+    for c in cas:
+        bons, refuses = reglages.controler(c["valeurs"])
+        if [bons, [[r["reglage"], r["raison"]] for r in refuses]] != [c["bons"], c["refuses"]]:
+            rates.append(c["nom"])
+    g.verifier(f"Liste commune avec le site : {len(cas)} cas, mêmes réglages acceptés, mêmes raisons", len(cas) > 100 and not rates, str(rates))
 
 
 # Lecture des réglages
@@ -436,6 +463,314 @@ def essai_depot(g):
     p4.contenu["volume"] = 98
     p4.deposer()
     g.verifier("Dépôt privé qui devient public : les dépôts s'arrêtent", len(public.depots) == 1)
+
+
+# Dépôt de l'état juste après de nouveaux réglages
+
+def essai_reponse_rapide(g):
+    faux = FauxGitHub()
+    faux.regler(volume_max=80)
+    p = Parent(g, faux)
+    p.lire()
+    p.deposer()
+
+    def vite(fois=1):
+        for _ in range(fois):
+            p.deposer(attendre_5_min=False)
+
+    def dit(nombre):
+        """Autant de dépôts depuis le début, et le dernier parle bien du fichier d'aujourd'hui."""
+        reglages_dits = faux.etat()["reglages"]
+        return len(faux.depots) == nombre and reglages_dits["version"] == faux.sha(faux.branches["main"]["reglages.json"])
+    premier = dit(1)
+    p.contenu["volume"] = 31
+    vite(3)
+    calme = len(faux.depots) == 1
+    faux.regler(volume_max=70)
+    p.lire()
+    avant = len(faux.depots)
+    vite(4)
+    g.verifier("Nouveaux réglages : un dépôt tout de suite, sans attendre les 5 min, et un seul",
+               premier and calme and avant == 1 and dit(2) and faux.etat()["volume"] == 31)
+    p.contenu["volume"] = 32
+    reste = p.e._prochain_depot - time.monotonic()
+    vite(3)
+    pas = len(faux.depots) == 2
+    p.deposer()
+    g.verifier("Les 5 min comptent depuis ce dépôt : un autre changement attend",
+               pas and echange.DEPOT - 0.5 < reste <= echange.DEPOT and len(faux.depots) == 3)
+    faux.regler(volume_max=999, volume=20)
+    p.lire()
+    vite(3)
+    refuse = dit(4) and [r["reglage"] for r in faux.etat()["reglages"]["refuses"]] == ["volume_max"]
+    faux.branches["main"]["reglages.json"] = b'{"volume": '
+    p.lire()
+    vite(3)
+    g.verifier("Réglage refusé, ou fichier abîmé : dit aussi vite, une seule fois",
+               refuse and dit(5) and faux.etat()["reglages"]["refuses"][0]["reglage"] == "reglages.json")
+    for k in range(5):
+        faux.regler(volume_max=50 + k)
+        p.lire()
+        vite(3)
+    un_par_un = dit(10)
+    for k in range(5):
+        faux.regler(volume_max=60 + k)
+    p.lire()
+    vite(3)
+    g.verifier("Cinq enregistrements de suite : un dépôt par version lue ; cinq dans la même minute : un seul", un_par_un and dit(11))
+    faux.regler(volume_max=64)          # la même version : GitHub peut oublier de répondre 304
+    p.e._etag = None
+    p.contenu["volume"] = 33
+    p.lire()
+    vite(3)
+    g.verifier("Fichier relu sans changement : aucun dépôt en plus", len(faux.depots) == 11 and faux.demandes[-1]["etag"] is None)
+
+    # Pas encore appliqué, ou titres pas encore lus
+    faux.regler(volume_max=70)
+    p.lire()
+    p.place = (False, False)
+    p.e._prochain_depot = 0.0           # même si les 5 min sont passées : un seul dépôt, quand tout est en place
+    vite(3)
+    p.place = (False, True)
+    vite(3)
+    attend = len(faux.depots) == 11
+    p.place = (True, False)
+    vite(3)
+    titres = len(faux.depots) == 11 and 0 < p.e._patience - time.monotonic() <= echange.RELECTURE
+    p.e._patience = time.monotonic()
+    vite(3)
+    g.verifier("Il part après l'application, puis attend les titres un court moment seulement", attend and titres and dit(12))
+    faux.regler(volume_max=71)
+    p.lire()
+    p.place = (False, False)
+    p.contenu["volume"] = 34
+    p.e._nouveaux -= 2 * echange.LECTURE
+    p.deposer()
+    normal = len(faux.depots) == 13 and p.e._nouveaux is not None
+    p.place = (True, True)
+    p.contenu["volume"] = 35
+    vite(3)
+    g.verifier("Réglages jamais appliqués : l'état normal n'est pas bloqué, et ils sont dits plus tard", normal and dit(14))
+
+    # Panne juste après l'application
+    faux.regler(volume_max=72)
+    p.lire()
+    faux.action = lambda methode, chemin: (500, {}) if methode == "PUT" else None
+    vite()
+    faux.action = lambda methode, chemin: None
+    n = faux.nombre()
+    vite(3)
+    attend = faux.nombre() == n and len(faux.depots) == 14 and p.e._pause_depot > time.monotonic()
+    p.e._pause_depot = 0.0
+    vite(3)
+    panne = attend and dit(15)
+    faux.regler(volume_max=73)
+    p.lire()
+    faux.action = lambda methode, chemin: (403, {"Retry-After": "90"}) if methode == "PUT" else None
+    vite()
+    faux.action = lambda methode, chemin: None
+    n = faux.nombre()
+    vite(3)
+    limite = faux.nombre() == n and p.e._attendre_jusqua - time.monotonic() > 80
+    p.e._attendre_jusqua = p.e._prochaine_lecture = 0.0
+    faux.action = lambda methode, chemin: (403, {"Retry-After": "90"}) if "reglages.json" in chemin else None
+    p.e.tour()                          # la limite est dite à la lecture : pas de dépôt dans le même tour
+    faux.action = lambda methode, chemin: None
+    limite = limite and faux.nombre() == n + 1 and len(faux.depots) == 15
+    p.e._attendre_jusqua = 0.0
+    vite(3)
+    limite = limite and dit(16)
+    faux.regler(volume_max=74)
+    p.lire()
+    faux.action = lambda methode, chemin: (403, {}) if methode == "PUT" else None
+    vite()
+    faux.action = lambda methode, chemin: None
+    vite(3)
+    refus = len(faux.depots) == 16 and p.e._pause_depot - time.monotonic() > 290
+    p.e._pause_depot = 0.0
+    vite(3)
+    g.verifier("GitHub en panne, limite ou refus juste après l'application : les attentes habituelles passent avant, puis un seul dépôt",
+               panne and limite and refus and dit(17), str((panne, limite, refus, len(faux.depots))))
+    faux.regler(volume_max=75)
+    p.lire()
+    faux.action = lambda methode, chemin: "couper après" if methode == "PUT" else None
+    vite()
+    faux.action = lambda methode, chemin: None
+    p.e._pause_depot = 0.0
+    p.contenu["volume"] = 36
+    vite(4)
+    g.verifier("Réponse perdue : le dépôt est reconnu, pas envoyé deux fois", dit(18) and faux.etat()["volume"] == 35 and p.e._nouveaux is None)
+
+    # Redémarrage
+    def redemarrer():
+        q = Parent(g, faux)
+        q.contenu = {"volume": 50 + len(faux.depots)}
+        return q
+    p = redemarrer()
+    p.lire()
+    vite(3)
+    rien = len(faux.depots) == 18
+    faux.regler(volume_max=76)
+    p.lire()
+    p = redemarrer()                    # arrêt entre la lecture et le dépôt
+    vite(3)
+    coupe = dit(19)
+    p = redemarrer()
+    p.lire()
+    vite(3)
+    suivi = json.loads((g.local / echange.FICHIER_SUIVI).read_text())
+    del suivi["version"]                # fichier écrit par la version d'avant
+    (g.local / echange.FICHIER_SUIVI).write_text(json.dumps(suivi))
+    p = redemarrer()
+    vite(3)
+    g.verifier("Redémarrage, même version : aucun dépôt en plus. Arrêt juste avant de répondre : il répond après, une fois",
+               rien and coupe and dit(19))
+
+    # Veille et mode configuration
+    faux.regler(volume_max=77)
+    p.lire()
+    p.e.veille()
+    p.e.tour()
+    dernier = dit(20)
+    vite(3)
+    p.e.reprendre()
+    p.lire()
+    p.contenu["volume"] = 1
+    vite(3)
+    veille = dernier and dit(20)
+    faux.regler(volume_max=78)
+    p.lire()
+    p.e.suspendre()
+    n = faux.nombre()
+    vite(3)
+    config = faux.nombre() == n
+    p.e.reprendre()
+    p.lire()
+    vite(3)
+    config = config and dit(21)
+    faux.regler(volume_max=79)
+    p.lire()
+    p.place = (False, False)            # veille avant l'application : dit au réveil
+    p.e.veille()
+    p.e.tour()
+    pas_encore = len(faux.depots) == 22 and p.e._nouveaux is not None
+    p.e.reprendre()
+    p.place = (True, True)
+    p.contenu["volume"] = 2
+    vite(3)
+    g.verifier("Veille : le dernier dépôt suffit. Mode configuration : rien, puis la réponse ensuite",
+               veille and config and pas_encore and dit(23), str((veille, config, pas_encore, len(faux.depots))))
+
+    # Une clé réparée après un refus : essayée tout de suite
+    faux.regler(volume_max=81)
+    p.lire()
+    faux.action = lambda methode, chemin: (403, {}) if methode == "PUT" else None
+    vite()
+    faux.action = lambda methode, chemin: None
+    faux.cle = CLE2
+    depot.ecrire_cle(g.local, DEPOT, CLE2)
+    vite(3)
+    g.verifier("Nouvelle clé après un refus d'écrire : l'état part sans attendre la fin de la pause", dit(24))
+
+
+def essai_reponse_du_lecteur(g):
+    """Un vrai lecteur, avec le faux GitHub. Les dépôts normaux sont arrêtés : seule la réponse aux réglages compte."""
+    faux = FauxGitHub()
+    faux.regler(playlists=[P1, P2])
+    L = lecteur(g, faux, wifi_simule=wifi.WifiSimule(delai_connexion=0.3))
+    attendre(lambda: faux.etat() is not None and L.echange._nouveaux is None, 5)
+    L.echange._prochain_examen = float("inf")
+    time.sleep(0.5)
+
+    def reponse(n, delai=3):
+        """Attend le dépôt n° n, puis vérifie qu'aucun autre ne suit."""
+        vu = attendre(lambda: len(faux.depots) >= n, delai)
+        time.sleep(0.8)
+        return vu and len(faux.depots) == n and faux.etat()["reglages"]["version"] == faux.sha(faux.branches["main"]["reglages.json"])
+    n = len(faux.depots)
+    lente = L.biblio.charger_playlist
+    L.biblio.charger_playlist = lambda uri: (time.sleep(0.15), lente(uri))[1]
+    faux.regler(playlists=[P1, P2, P3], volume_max=60, veille_sans_musique=2)
+    ok = reponse(n + 1)
+    etat = faux.etat()
+    g.verifier("Nouvelle playlist, volume, et un réglage refusé : une seule réponse, avec les titres de la playlist et le refus",
+               ok and etat["reglages"]["appliques"]["playlists"] == [P1, P2, P3] and etat["reglages"]["appliques"]["volume_max"] == 60
+               and etat["contenu"]["playlists"][2]["titres"] and [r["reglage"] for r in etat["reglages"]["refuses"]] == ["veille_sans_musique"],
+               str(etat["contenu"]["playlists"][-1:]))
+    L.biblio.charger_playlist = lente
+    # Elle lance un titre : les playlists attendent la fin du lancement, la réponse aussi
+    g.dans_la_boucle(lambda: setattr(L, "transition_jusqua", time.monotonic() + 1.5))
+    faux.regler(playlists=[P1, P2], volume_max=60)
+    time.sleep(1.2)
+    attend = len(faux.depots) == n + 1 and L.cfg["playlists"] == [P1, P2, P3]
+    g.verifier("Titre en train de démarrer : la réponse attend que les playlists soient vraiment changées",
+               attend and reponse(n + 2) and faux.etat()["reglages"]["appliques"]["playlists"] == [P1, P2])
+    faux.action = lambda methode, chemin: (500, {}) if methode == "PUT" else None
+    faux.regler(playlists=[P1, P2], volume_max=70)
+    attendre(lambda: L.cfg["volume_max"] == 70)
+    time.sleep(0.3)
+    faux.action = lambda methode, chemin: None
+    g.verifier("GitHub en panne juste après l'application : le lecteur garde ses réglages, et répond au retour",
+               L.cfg["volume_max"] == 70 and len(faux.depots) == n + 2 and reponse(n + 3, 5))
+    g.dans_la_boucle(L._mettre_en_veille)
+    attendre(lambda: not L.wifi.allume, 5)
+    m = len(faux.depots)
+    faux.regler(playlists=[P1, P2], volume_max=75)
+    time.sleep(1.0)
+    silence = m == n + 4 and len(faux.depots) == m and L.cfg["volume_max"] == 70
+    g.dans_la_boucle(L._reveiller)
+    g.verifier("Enregistré pendant la veille : rien avant le réveil, puis une seule réponse", silence and reponse(m + 1, 5) and L.cfg["volume_max"] == 75)
+    L.arreter()
+    m = len(faux.depots)
+    L2 = lecteur(g, faux, playlists=[P1, P2])
+    L2.echange._prochain_examen = float("inf")
+    time.sleep(1.2)
+    g.verifier("Lecteur redémarré, même fichier : aucun dépôt en plus", len(faux.depots) == m and L2.cfg["volume_max"] == 75)
+
+
+def essai_spotify_pour_parents(g):
+    """« Pas connecté » seulement quand le lecteur en est sûr, sinon rien (None)."""
+    L = g.lecteur(g.cfg(playlists=[P1]), wifi.WifiSimule(delai_connexion=0.1))
+
+    def dit(depuis=0):
+        """Ce qu'il dirait si `depuis` secondes avaient passé."""
+        def lire():
+            L.sans_spotify_depuis -= depuis
+            return L._instantane()[0]["spotify"]
+        return L._demander(lire)
+    long = app.SPOTIFY_SUR + 1
+
+    def message(**ev):
+        L.q.put(("soloist", ev))
+        time.sleep(0.15)
+    connecte = dit(long) == {"soloist": True, "connecte": True}
+    message(type="auth_state", logged_in=False)
+    juste_apres = dit()["connecte"]
+    sur = dit(long)
+    message(type="auth_state", logged_in=True)
+    revenu = dit()["connecte"]
+    message(type="_deconnecte")
+    perdu, perdu_sur = dit()["connecte"], dit(long)
+    g.verifier("Compte Spotify pas connecté, ou Soloist arrêté : dit après une minute seulement, retiré dès la connexion",
+               connecte and juste_apres is None and sur == {"soloist": True, "connecte": False} and revenu is True
+               and perdu is None and perdu_sur == {"soloist": False, "connecte": False}, str((juste_apres, sur, revenu, perdu, perdu_sur)))
+    g.dans_la_boucle(L._mettre_en_veille)
+    veille = dit()["connecte"]
+    g.dans_la_boucle(L._reveiller)
+    reveil, plus_tard = dit()["connecte"], dit(long)["connecte"]
+    L.q.put(("reseau", False))
+    L.q.put(("reseau", True))
+    time.sleep(0.15)
+    internet = dit()["connecte"]
+    g.verifier("Réveil ou retour d'Internet : pas de fausse alerte, une nouvelle minute d'abord",
+               veille is False and reveil is None and plus_tard is False and internet is None, str((veille, reveil, plus_tard, internet)))
+    L.arreter()
+    L2 = g.lecteur(g.cfg(playlists=[P1]), avant_demarrage=lambda L: setattr(L.soloist, "sur_evenement", lambda ev: None))
+    debut = L2._demander(lambda: L2._instantane()[0]["spotify"])
+    L2.sans_spotify_depuis -= long
+    ensuite = L2._demander(lambda: L2._instantane()[0]["spotify"])
+    g.verifier("Démarrage sans Soloist : il ne dit rien au début, puis « pas connecté »",
+               debut == {"soloist": False, "connecte": None} and ensuite == {"soloist": False, "connecte": False}, str((debut, ensuite)))
 
 
 # Clé refusée, attente demandée, redirection
@@ -922,6 +1257,311 @@ def essai_podcast_https(g):
                and pod._trouver(https + "?autre") is None)
 
 
+# Podcast retiré, remis, renommé, déplacé
+
+def en_https(pod):
+    """Le serveur d'essai n'a pas https : les adresses https:// des réglages y mènent en http."""
+    pod._ouvrir = lambda url: podcasts.Podcasts._ouvrir(pod, url.replace("https://", "http://"))
+
+
+def faux_podcast(prefixe, titre, episodes=3):
+    p = FauxPodcast(prefixe, titre)
+    for k in range(1, episodes + 1):
+        p.ajouter(k)
+    p.publier()
+    p.https = p.url.replace("http://", "https://")
+    p.telecharges = lambda: sum(p.serveur.compte(ep["chemin"]) for ep in p.episodes)
+    return p
+
+
+def lecteur_podcasts(g, faux, **plus):
+    g.creer_musique(["Fichiers 1"])
+    depot.ecrire_cle(g.local, DEPOT, CLE)
+
+    def avant_demarrage(L):
+        L.echange.connexion = faux.connexion
+        L.podcasts.demarrer = lambda: None      # l'essai fait lui-même les vérifications
+        en_https(L.podcasts)
+    return g.lecteur(g.cfg(playlists=[P1], **plus), avant_demarrage=avant_demarrage)
+
+
+def noms(L):
+    return [p["nom"] for p in L.playlists]
+
+
+def essai_podcast_retire(g):
+    faux = FauxGitHub()
+    h, c = faux_podcast("retire-h", "Histoires"), faux_podcast("retire-c", "Contes")
+    h.serveur.route("/retire-h/ancienne.xml", redirection=h.url)
+    ancienne = h.https.replace("flux.xml", "ancienne.xml")
+    faux.regler(playlists=[P1], podcasts=[h.https, c.https])
+    L = lecteur_podcasts(g, faux)
+    attendre(lambda: L.podcasts_recus)
+    L.podcasts.verifier()
+    ok = attendre(lambda: len(L.playlists) == 4)
+    g.verifier("Ordre : playlists Spotify, podcasts dans l'ordre des parents, puis les autres dossiers",
+               ok and noms(L) == ["Spotify (essai)", "Histoires", "Contes", "Fichiers 1"], str(noms(L)))
+    g.ouvrir_playlist(1)
+    g.appui("A", duree=1.2)                     # cœur sur le premier épisode
+    g.appui("X")
+    joue, coeur = L.local["uri"], dict(L.avis)
+    faux.regler(playlists=[P1], podcasts=[c.https, {"flux": h.https, "nom": "Nos histoires"}, ancienne])
+    ok = attendre(lambda: noms(L) == ["Spotify (essai)", "Contes", "Nos histoires", "Fichiers 1"])
+    g.verifier("Podcast renommé et déplacé pendant l'écoute : visible tout de suite, l'épisode et le cœur restent",
+               ok and g.joue_local() and L.local["uri"] == joue and L.avis == coeur
+               and L.resume()["en_cours"]["nom"] == "Histoire 3" and L._vue_lecture_locale()["artistes"] == "Nos histoires", str(noms(L)))
+    L.podcasts.verifier()
+    etat = L.etat_pour_parents()
+    contenu = etat["contenu"]
+    g.verifier("L'état donne le nom et le nombre de titres de chaque playlist et podcast",
+               contenu["playlists"] == [{"adresse": P1, "nom": "Spotify (essai)", "titres": 4, "erreur": None}]
+               and contenu["podcasts"][:2] == [{"flux": c.https, "nom": "Contes", "episodes": 3, "erreur": None},
+                                               {"flux": h.https, "nom": "Nos histoires", "episodes": 3, "erreur": None}], str(contenu))
+    g.verifier("Deuxième adresse du même podcast (redirection) : non téléchargé, l'état dit lequel c'est",
+               contenu["podcasts"][2] == {"flux": ancienne, "nom": None, "episodes": None, "erreur": "même podcast que « Nos histoires »"}
+               and h.telecharges() == 3 and len(list(g.musique.iterdir())) == 3, str(contenu["podcasts"][2]))
+    version = depot.empreinte_git(faux.branches["main"]["reglages.json"])
+    g.verifier("L'état dit quelle version de reglages.json le lecteur a lue", etat["reglages"]["version"] == version)
+
+    # Une liste refusée, un fichier abîmé ou absent ne retirent rien.
+    rates = []
+    for contenu in (b'{"podcasts": "x"}', b'{"podcasts": [3]}', b'{"podcasts": [', b"", b"[]", b"{}", None):
+        if contenu is None:
+            faux.branches["main"].pop("reglages.json")
+        else:
+            faux.branches["main"]["reglages.json"] = contenu
+        n = faux.nombre("GET", "reglages.json")
+        attendre(lambda: faux.nombre("GET", "reglages.json") >= n + 2)
+        L.podcasts.verifier()
+        if noms(L) != ["Spotify (essai)", "Contes", "Nos histoires", "Fichiers 1"] or L.sursis_local:
+            rates.append(contenu)
+    marques = [f for f in g.musique.glob("*/.podcast.json") if "retire" in json.loads(f.read_text())]
+    g.verifier("Liste refusée, fichier abîmé, vide ou absent (7 cas) : aucun podcast n'est retiré", not rates and not marques, str(rates))
+
+    # Retiré pendant l'écoute
+    (g.musique / "Contes" / "Ajouté par les parents.m4a").touch()
+    chemin = L.joueur.chemin
+    faux.regler(playlists=[P1], podcasts=[])
+    ok = attendre(lambda: noms(L) == ["Spotify (essai)", "Fichiers 1"])
+    time.sleep(0.6)
+    g.verifier("Podcast retiré pendant l'écoute : il disparaît, l'épisode continue avec son titre à l'écran",
+               ok and g.joue_local() and L.local["uri"] == joue and L.ecran == "lecture" and L.sursis_local
+               and L.resume()["en_cours"]["nom"] == "Histoire 3" and L.joueur.joue and L.joueur.chemin == chemin, str(noms(L)))
+    L.podcasts.verifier()
+    g.dans_la_boucle(L._recharger_playlists)
+    ok = attendre(lambda: noms(L) == ["Spotify (essai)", "Contes", "Fichiers 1"])
+    g.verifier("Fichier ajouté à la main dans le dossier d'un podcast retiré : il reste visible, seul",
+               ok and [t["nom"] for t in L.playlists[1]["titres"]] == ["Ajouté par les parents"], str(noms(L)))
+    g.dans_la_boucle(L._mettre_en_veille)
+    g.dans_la_boucle(L._reveiller)
+    pause = not g.joue_local() and L.ecran == "lecture"
+    g.appui("X")
+    g.verifier("Après une veille, X reprend l'épisode du podcast retiré", pause and g.joue_local() and L.local["uri"] == joue)
+    g.eteindre()
+    g.dans_la_boucle(lambda: L.joueur.aller(599.8))
+    ok = attendre(lambda: L.local is None)
+    time.sleep(0.6)
+    g.verifier("À la fin de l'épisode : la musique s'arrête, écran des playlists, écran éteint s'il l'était",
+               ok and not L._joue() and not L.joueur.joue and L.ecran == "playlists" and not L.allume and not L.sursis_local)
+    g.dans_la_boucle(lambda: setattr(L, "allume", True))
+
+    # Remis à temps
+    faux.regler(playlists=[P1], podcasts=[{"flux": h.https, "nom": "Nos histoires"}, c.https])
+    ok = attendre(lambda: noms(L) == ["Spotify (essai)", "Nos histoires", "Contes", "Fichiers 1"])
+    L.podcasts.verifier()
+    g.verifier("Remis avant 30 jours : il revient tout de suite avec ses fichiers et son cœur, sans rien télécharger",
+               ok and h.telecharges() == c.telecharges() == 3 and len(L.playlists[1]["titres"]) == 3
+               and L.avis.get(joue) == "aime" and not any("retire" in json.loads(f.read_text()) for f in g.musique.glob("*/.podcast.json")),
+               f"{noms(L)} {h.telecharges()}")
+    g.ouvrir_playlist(1)
+    g.appui("X")
+    faux.regler(playlists=[P1], podcasts=[c.https])
+    attendre(lambda: L.sursis_local)
+    faux.regler(playlists=[P1], podcasts=[c.https, h.https])
+    ok = attendre(lambda: not L.sursis_local and noms(L)[2:3] == ["Histoires"])
+    suivant = L.playlists[2]["titres"][1]["uri"]
+    g.appui("B", duree=1.2)
+    g.verifier("Remis avant la fin de l'épisode : rien ne s'arrête, l'épisode suivant se joue",
+               ok and g.joue_local() and L.local["uri"] == suivant, str(noms(L)))
+    faux.regler(playlists=[P1], podcasts=[c.https])
+    attendre(lambda: L.sursis_local)
+    g.appui("A", duree=1.2)
+    debut = g.joue_local() and L.local["uri"] == suivant
+    g.appui("B", duree=1.2)
+    g.verifier("Podcast retiré : « suivant » arrête la musique, « précédent » revient au début de l'épisode",
+               debut and L.local is None and not L.joueur.joue and L.ecran == "playlists")
+    L.arreter()
+    L2 = lecteur_podcasts(g, faux, podcasts=[h.https])
+    g.verifier("Après un redémarrage, le podcast retiré reste caché, même s'il est dans le fichier local",
+               noms(L2) == ["Spotify (essai)", "Contes", "Fichiers 1"], str(noms(L2)))
+
+
+def essai_retire_30_jours(g):
+    JOUR, t0 = 86400, 1_800_000_000.0
+    a, b = faux_podcast("mois-a", "Podcast A"), faux_podcast("mois-b", "Podcast B")
+    pod, heure, recue, liste, changements = g.podcasts(), [None], [None], [[a.https, b.https]], []
+    en_https(pod)
+    pod.reglages, pod.heure_sure, pod.liste_recue = lambda: (liste[0], 5), lambda: heure[0], lambda: recue[0]
+    pod.apres_changement = lambda: changements.append(1)
+    pod.verifier()
+    A, B = g.musique / "Podcast A", g.musique / "Podcast B"
+    episodes = sorted(A.glob("*.mp3"))
+    g.proteges = {f"local:Podcast A/{episodes[0].name}"}      # un cœur
+
+    def marque(dossier):
+        return json.loads((dossier / ".podcast.json").read_text()).get("retire")
+    liste[0] = [b.https]
+    pod.verifier()
+    sans_liste = marque(A)
+    recue[0] = [b.https]
+    pod.verifier()
+    g.horloge.t += 400 * JOUR               # l'horloge du Pi saute en avant
+    pod.verifier()
+    g.verifier("Sans liste reçue des parents, rien n'est retiré ; sans heure sûre, les jours ne comptent pas",
+               sans_liste is None and marque(A) == {"depuis": None} and marque(B) is None and sorted(A.glob("*.mp3")) == episodes)
+    heure[0] = t0
+    pod.verifier()
+    heure[0] = t0 + 29.9 * JOUR
+    g.horloge.t += 400 * JOUR
+    pod.verifier()
+    avant = marque(A) == {"depuis": t0} and sorted(A.glob("*.mp3")) == episodes
+    heure[0] = None
+    pod.verifier()
+    g.verifier("Les 30 jours comptent depuis la première heure sûre ; une date fausse n'efface rien",
+               avant and sorted(A.glob("*.mp3")) == episodes)
+    liste[0] = recue[0] = [b.https, a.https]
+    heure[0] = t0 + 29.95 * JOUR
+    pod.verifier()
+    remis = marque(A) is None
+    liste[0] = recue[0] = [b.https]
+    pod.verifier()
+    heure[0] += 29 * JOUR
+    pod.verifier()
+    g.verifier("Remis puis retiré : les 30 jours repartent de zéro", remis and marque(A) == {"depuis": t0 + 29.95 * JOUR} and A.exists())
+    # Le jour venu : ce que les parents ont ajouté reste.
+    (A / "Ajouté.m4a").write_bytes(b"parents")
+    (A / "cover.jpg").write_bytes(b"pochette des parents")
+    dehors = g.musique / "dehors.mp3"
+    dehors.write_bytes(b"dehors")
+    manif = json.loads((A / ".podcast.json").read_text())
+    manif["episodes"]["faux"] = {"fichier": "../dehors.mp3", "titre": "x"}
+    (A / ".podcast.json").write_text(json.dumps(manif))
+    heure[0] += 2 * JOUR
+    pod.en_cours = lambda: f"local:Podcast A/{episodes[1].name}"
+    pod.verifier()
+    ecoute = sorted(A.glob("*.mp3")) == episodes
+    pod.en_cours = lambda: None
+    pod.verifier()
+    g.verifier("L'épisode en cours est de ce podcast, ou le lecteur ne répond pas : rien n'est effacé encore",
+               ecoute and sorted(A.glob("*.mp3")) == episodes)
+    pod.en_cours, avant = lambda: "", len(changements)
+    pod.verifier()
+    g.verifier("Après 30 jours : épisodes effacés, même avec un cœur, et les listes sont relues",
+               not list(A.glob("*.mp3")) and not (A / ".podcast.json").exists() and not (A / ".images").exists() and len(changements) == avant + 1)
+    g.verifier("Le fichier et la pochette des parents restent, visibles ; rien n'est effacé hors du dossier",
+               sorted(f.name for f in A.iterdir()) == ["Ajouté.m4a", "cover.jpg"] and dehors.exists()
+               and [p["nom"] for p in g.liste()] == ["Podcast A", "Podcast B"] and "podcast" not in g.liste()[0])
+    liste[0] = recue[0] = []
+    pod.verifier()
+    heure[0] += 31 * JOUR
+    pod.verifier()
+    g.verifier("Tous les podcasts retirés : un dossier sans fichier des parents disparaît en entier", not B.exists() and A.exists())
+    ancien = g.musique / "Ancien"               # créé par une version du lecteur sans l'empreinte de la pochette
+    ancien.mkdir()
+    (ancien / "cover.jpg").write_bytes(b"peut-etre des parents")
+    (ancien / ".podcast.json").write_text(json.dumps({"flux": "https://exemple.test/ancien", "pochette": "cover.jpg", "episodes": {},
+                                                      "retire": {"depuis": heure[0] - 31 * JOUR}}))
+    pod.verifier()
+    g.verifier("Pochette d'origine inconnue : gardée", [f.name for f in ancien.iterdir()] == ["cover.jpg"])
+    liste[0] = recue[0] = [b.https]
+    pod.verifier()
+    g.verifier("Remis après 30 jours : téléchargé de nouveau, sous les mêmes noms",
+               len(list(B.glob("*.mp3"))) == 3 and b.telecharges() == 6)
+
+
+def essai_heure_sure(g):
+    faux = FauxGitHub()
+    faux.regler(volume=30)
+    p = Parent(g, faux)
+    p.lire()
+    une = p.e.heure_sure()
+    p.lire()
+    deux = p.e.heure_sure()
+    faux.decalage = 60 * 86400
+    p.lire()
+    saut = p.e.heure_sure()
+    faux.decalage = 0
+    p.lire()
+    retour = p.e.heure_sure()
+    p.lire()
+    g.verifier("Heure sûre : deux réponses de GitHub qui s'accordent ; un saut de 60 jours n'est pas cru",
+               une is None and abs(deux - time.time()) < 5 and saut is None and retour is None and abs(p.e.heure_sure() - time.time()) < 5)
+    p.en_ligne = False
+    time.sleep(5 * echange.LECTURE + 0.2)
+    p.lire()
+    g.verifier("Sans réponse récente de GitHub, l'heure n'est plus sûre", p.e.heure_sure() is None)
+
+
+def essai_meme_podcast(g):
+    a, autre = faux_podcast("double-a", "Podcast A"), faux_podcast("double-b", "Podcast B")
+    a.serveur.route("/double-a/ancienne.xml", redirection=a.url)
+    ancienne = a.https.replace("flux.xml", "ancienne.xml")
+    pod, liste = g.podcasts(), [[ancienne, a.https, autre.https]]
+    en_https(pod)
+    pod.reglages = lambda: (liste[0], 5)
+    pod.verifier()
+    g.verifier("Deux adresses pour un podcast : seule l'adresse finale est téléchargée, quel que soit l'ordre",
+               a.telecharges() == 3 and pod.doublons == {podcasts.cle_flux(ancienne): podcasts.cle_flux(a.https)}
+               and sorted(p["nom"] for p in g.liste()) == ["Podcast A", "Podcast B"], str(pod.doublons))
+    liste[0] = [ancienne, autre.https]
+    lus = pod.verifier()
+    g.verifier("L'autre adresse n'est plus dans la liste : celle-ci est lue tout de suite", lus == 1 and not pod.doublons)
+    # La première a déjà un dossier : elle le garde, même quand l'adresse finale est ajoutée ensuite.
+    b = faux_podcast("double-c", "Podcast C")
+    b.serveur.route("/double-c/ancienne.xml", redirection=b.url)
+    vieille = b.https.replace("flux.xml", "ancienne.xml")
+    liste[0] = [vieille]
+    pod.verifier()
+    liste[0] = [b.https, vieille]
+    pod.verifier()
+    g.verifier("Podcast déjà téléchargé, puis ajouté avec son autre adresse : pas de deuxième dossier",
+               b.telecharges() == 3 and pod.doublons == {podcasts.cle_flux(b.https): podcasts.cle_flux(vieille)}, str(pod.doublons))
+    pod.erreurs.clear()
+    vide = FauxPodcast("double-d", "Trop court")
+    vide.ajouter(1, duree="00:01:00")
+    vide.publier()
+    b.serveur.route("/double-c/page.html", corps=b"<html>bonjour", type="text/html")
+    liste[0] = [vide.url, b.serveur.base + "/double-c/page.html", b.serveur.base + "/double-c/absent.xml", "http://127.0.0.1:1/flux.xml"]
+    pod.verifier()
+    raisons = [pod.erreurs.get(podcasts.cle_flux(f), "") for f in liste[0]]
+    g.verifier("Podcast non lu : une raison simple pour les parents, sans l'adresse",
+               ["3 minutes" in raisons[0], "ne donne pas un podcast" in raisons[1], "404" in raisons[2], "ne répond pas" in raisons[3]] == [True] * 4
+               and not any("127.0.0.1" in r for r in raisons), str(raisons))
+
+
+def essai_playlist_refusee(g):
+    faux = FauxGitHub()
+    faux.regler(playlists=[P1, P2, {"adresse": P3, "nom": "Trois"}])
+    L = lecteur(g, faux, playlists=[P1])
+    from lecteur.bibliotheque import Bibliotheque, api as vraie_api
+    import lecteur.bibliotheque as module
+    codes = {P1[17:]: 200, P2[17:]: 404, P3[17:]: 500}
+    (L.biblio.dossier / "playlists" / f"{P2[17:]}.json").write_text(json.dumps(communs.playlist_spotify(P2)))
+    module.api = lambda methode, chemin, params=None: (
+        codes[chemin.split("/")[2]], {"name": "Vraie", "items": [{"item": {"uri": "spotify:track:x", "name": "X"}}], "next": None})
+    try:
+        L.biblio.charger_playlist = lambda uri: Bibliotheque.charger_playlist(L.biblio, uri)
+        g.dans_la_boucle(L._recharger_playlists)
+        attendre(lambda: len(L.erreurs_playlists) == 2)
+        contenu = L.etat_pour_parents()["contenu"]["playlists"]
+    finally:
+        module.api = vraie_api
+    g.verifier("Playlist que Spotify refuse ou ne donne pas : l'état dit pourquoi, la dernière liste connue reste",
+               contenu[0]["erreur"] is None and contenu[0]["titres"] == 1 and "refuse" in contenu[1]["erreur"] and contenu[1]["titres"] == 4
+               and contenu[2] == {"adresse": P3, "nom": "Trois", "titres": None, "erreur": "Spotify n'a pas donné cette playlist au dernier essai"},
+               str(contenu))
+
+
 # Veille et mode configuration
 
 def essai_veille(g):
@@ -992,14 +1632,14 @@ def essai_etat(g):
     etat = L.etat_pour_parents()
     texte = en_texte(etat)
     attendu = {"format", "appareil", "veille", "lecture", "volume", "spotify", "reglages", "avis", "signaux", "suggestions",
-               "place_libre_go", "versions", "derniere_erreur"}
+               "place_libre_go", "versions", "derniere_erreur", "contenu"}
     g.verifier("L'état contient ce qui est prévu, et rien d'autre", set(etat) == attendu and "date" in json.loads(texte), str(set(etat) ^ attendu))
     g.verifier(f"L'état reste petit : {SIGNAUX_MAX} signaux, 100 avis, les plus récents d'abord",
                len(etat["signaux"]) == SIGNAUX_MAX and etat["signaux"][0]["titre"] == "spotify:track:s2999" and len(etat["avis"]) == 100
                and etat["avis"][0]["titre"] == "spotify:track:avis299" and len(texte.encode()) <= TAILLE_MAX, f"{len(texte.encode())} octets")
     gros = Etat("simulateur", g.local, g.musique).construire(
         {"veille": False, "lecture": None, "volume": 1, "spotify": {}, "reglages": {"podcasts": []}, "erreur": None,
-         "avis": [{"nom": "x" * 3000}] * 100, "signaux": [{"nom": "x" * 3000}] * 30}, [{"nom": "x" * 3000}] * 30, [])
+         "contenu": {"playlists": [], "podcasts": []}, "avis": [{"nom": "x" * 3000}] * 100, "signaux": [{"nom": "x" * 3000}] * 30}, [{"nom": "x" * 3000}] * 30, [])
     g.verifier("Même avec des noms très longs, il ne dépasse pas 60 Ko", len(en_texte(gros).encode()) <= TAILLE_MAX and gros["avis"])
     interdits = [CLE, "github_pat", DEPOT, "NOM_APPAREIL", "PERSONNEL", str(g.local), str(Path.home()), "Hôtel de la Plage"]
     resume = json.dumps(L.resume(), ensure_ascii=False)
@@ -1037,7 +1677,9 @@ def essai_etat(g):
                (archive, vide, version_code(racine)) == ("1a2b3c4 2026-12-23", None, "1234567"), str((archive, vide, version_code(racine))))
 
 
-ESSAIS = [essai_reglages, essai_lecture, essai_depot, essai_refus, essai_certificat, essai_cle, essai_reglages_en_direct,
+ESSAIS = [essai_reglages, essai_cas_communs, essai_podcast_retire, essai_retire_30_jours, essai_heure_sure, essai_meme_podcast,
+          essai_playlist_refusee, essai_lecture, essai_depot, essai_reponse_rapide,
+          essai_reponse_du_lecteur, essai_spotify_pour_parents, essai_refus, essai_certificat, essai_cle, essai_reglages_en_direct,
           essai_nom_affiche, essai_podcast_https, essai_playlist_retiree, essai_retiree_en_pause, essai_retiree_puis_remise, essai_retiree_cas_rares, essai_veille, essai_etat]
 
 
@@ -1080,6 +1722,7 @@ def main():
     echange.traceback.print_exc = lambda: communs.ERREURS.append(repr(sys.exc_info()[1]))
     # Durées raccourcies : une minute devient 0,3 s, cinq minutes 2 s.
     echange.PAS, echange.LECTURE, echange.DEPOT, echange.EXAMEN, echange.DEMARRAGE = 0.05, 0.3, 2.0, 0.2, 0.3
+    echange.RELECTURE = 1.0
     app.DERNIER_DEPOT = 1.0
     wifi.WifiSimule.PORT_PAGE = 0       # un port libre : plusieurs séries peuvent tourner en même temps
     echange.ESPACER_PANNE = (0.5, 4.0)

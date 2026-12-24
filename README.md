@@ -177,6 +177,12 @@ Chaque podcast devient une playlist hors ligne, par exemple pour l'avion.
   s'il reste moins de 200 Mo de place, le lecteur garde ce qu'il a.
 - Le nom d'un fichier téléchargé ne change jamais (les avis et les reprises l'utilisent).
   Le fichier caché `.podcast.json` du dossier garde la liste des épisodes téléchargés.
+- Ordre des playlists à l'écran : celles de Spotify, puis les podcasts, dans l'ordre choisi par les
+  parents, puis les autres dossiers de musique.
+- Podcast retiré par les parents : voir « Réglages à distance ». Le retirer de `local/lecteur.json`
+  ne suffit pas : ses fichiers restent, et son dossier reste visible.
+- Deux adresses du même podcast (l'une mène à l'autre par une redirection) : une seule est
+  téléchargée, et l'état dit « même podcast que... ».
 
 ## Réglages à distance et état (dépôt privé)
 
@@ -202,8 +208,10 @@ Réglages : fichier `reglages.json`, branche `main`, écrit par les parents, jam
 - Limites : 1 à 50 playlists, 30 podcasts au plus (adresses `https://`), 1 à 100 épisodes, volumes
   de 0 à 100, veilles de 5 à 720 min, attente des podcasts de 0 à 240 min.
 - Nom affiché d'une playlist ou d'un podcast : facultatif, 60 caractères au plus. Sans lui, la
-  playlist garde son nom de Spotify. Nom de playlist faux : seul le nom est
+  playlist garde son nom de Spotify, et le podcast le sien. Nom de playlist faux : seul le nom est
   ignoré. Nom de podcast faux : la nouvelle liste des podcasts est refusée.
+- Un mot inconnu à côté de `adresse`, `flux` ou `nom` est ignoré et signalé dans l'état. La playlist
+  ou le podcast marche quand même.
 - Changer le nom ou l'ordre des playlists ne touche ni à la musique, ni aux cœurs, ni aux signaux.
   L'état donne le nom affiché, jamais celui de Spotify.
 - La même adresse de podcast en `http://` et en `https://` est le même podcast : son dossier et ses
@@ -219,21 +227,35 @@ Réglages : fichier `reglages.json`, branche `main`, écrit par les parents, jam
 - Playlist retirée pendant l'écoute : elle disparaît de la liste, le titre en cours va jusqu'au
   bout (même après une pause ou une veille), puis la musique s'arrête et l'écran des playlists
   revient. Un court début du titre suivant peut s'entendre : il ne compte dans aucun signal.
-- Podcast retiré : il n'est plus mis à jour, mais ses épisodes restent. Moins d'épisodes par
-  podcast : les plus anciens sont effacés à la prochaine vérification du podcast (6 h au plus),
-  sauf ceux qui ont un cœur.
+- Podcast retiré pendant l'écoute : pareil, l'épisode en cours va jusqu'au bout, puis la musique
+  s'arrête. « Retiré » veut dire absent d'une liste de podcasts valide, reçue du dépôt : un fichier
+  illisible, une liste refusée ou absente ne retirent rien.
+- Ses fichiers sont effacés après 30 jours, même avec un cœur. Le cœur reste dans le journal. Les
+  30 jours se comptent avec l'heure donnée par GitHub, si deux lectures de suite s'accordent :
+  l'horloge du Pi peut être fausse, et ne fait rien effacer. Remis avant, le podcast revient avec
+  ses fichiers et ses cœurs. Les fichiers, les dossiers et la pochette ajoutés par les parents ne sont
+  jamais effacés, et restent visibles.
+- Moins d'épisodes par podcast : les plus anciens sont effacés à la prochaine vérification du
+  podcast (6 h au plus), sauf ceux qui ont un cœur.
 
 État : fichier `etat-lecteur.json` (le Pi) ou `etat-simulateur.json` (le Mac), sur la branche
 `etat`, qui n'a aucun lien avec `main`. On peut l'effacer sans risque : le lecteur la recrée.
 
 - Contenu : date, titre et playlist en cours, lecture ou pause, veille, volume, réglages appliqués
-  et refusés, 100 derniers avis, 30 derniers signaux, suggestions, connexion Spotify, versions du
-  code et de Soloist, place libre, dernière erreur. 60 Ko au plus.
+  et refusés, version de `reglages.json` lue (`reglages.version`, son empreinte Git), playlists et
+  podcasts avec leur nom, leur nombre de titres et l'erreur s'ils ne se lisent pas (`contenu`),
+  100 derniers avis, 30 derniers signaux, suggestions, connexion Spotify (« non » seulement après
+  1 min sans connexion), versions du code et de Soloist, place libre, dernière erreur. 60 Ko au plus.
 - Jamais : nom de réseau, mot de passe, clé, nom de compte, ni ce qui suit « ? » dans l'adresse
-  d'un podcast.
-- Déposé seulement si quelque chose change (la date et la place libre seules ne comptent pas), au plus toutes les
-  5 min, plus une fois au début de la veille : le Wi-Fi attend ce dépôt 8 s au plus. Rien pendant
-  la veille ni pendant le mode configuration.
+  d'un podcast (écrit `?…`, pour dire que l'adresse n'est pas entière).
+- Déposé seulement si quelque chose change (la date et la place libre seules ne comptent pas), au
+  plus toutes les 5 min. Deux exceptions :
+  - une fois par nouvelle version de `reglages.json`, dès que les réglages sont en place, même si
+    l'un d'eux est refusé. Il attend 15 s au plus les titres d'une nouvelle playlist. Les 5 min
+    repartent de ce dépôt ;
+  - une fois au début de la veille : le Wi-Fi attend ce dépôt 8 s au plus.
+- Rien pendant la veille ni pendant le mode configuration. Après une panne ou un refus de GitHub,
+  les attentes passent avant tout dépôt.
 - Le lecteur vérifie avant chaque dépôt que le dépôt GitHub est privé. Sinon, il ne dépose rien.
 - Dans le simulateur, http://127.0.0.1:8090/etat-parents montre l'état tel qu'il serait déposé.
 
@@ -252,6 +274,37 @@ La clé GitHub, une fois par appareil :
   (5 min, puis 10 min, jusqu'à 6 h) et le dit dans son journal. Relancer le script avec une
   nouvelle clé suffit, sans redémarrer.
 - Appareil perdu : supprimer sa clé sur GitHub, dans la même page.
+
+## Site des parents
+
+Le dossier `docs/` est un site pour téléphone : GitHub Pages le sert tel quel. Il lit et écrit le
+dépôt privé avec une clé GitHub, une par appareil, créée comme celle du lecteur, avec le compte à
+qui est le dépôt : GitHub refuse les clés « fine-grained » d'un compte seulement invité.
+
+- Onglet Contenu : ajouter, retirer, ranger et renommer les playlists et les podcasts. Onglet
+  Réglages : volumes, épisodes gardés, durées de veille.
+- Rien ne change avant « Enregistrer ». Le site écrit seulement `reglages.json`, sur `main`, et
+  seulement les réglages changés. Il garde ce qu'il ne connaît pas, et `attente_podcasts`, qu'il ne
+  montre pas. Un travail pas enregistré reste sur l'appareil.
+- Reçu, en attente ou refusé : le site compare `reglages.json` et l'état. Il lit l'état du lecteur,
+  sinon celui du simulateur. La réponse du lecteur arrive en 1 à 2 min : après « Enregistrer », le
+  site relit toutes les 15 s tant qu'un réglage est en attente, 3 min au plus, puis toutes les 60 s.
+- Spotify pas connecté sur le lecteur : une ligne le dit dans la carte « Le lecteur ».
+- Deux parents en même temps : le site montre ce qui est différent et demande quoi garder.
+- La clé et l'adresse du dépôt privé sont dans la mémoire du navigateur (noms qui commencent par
+  `lecteur-musique.`). La clé part seulement vers api.github.com. « Oublier la clé sur cet
+  appareil » efface tout. Un dépôt public est refusé, à la connexion et avant chaque enregistrement.
+- Les autres sites de la même adresse github.io peuvent lire cette mémoire : n'y mettre que des
+  sites de confiance.
+- Podcasts proposés : une courte liste, dans `docs/podcasts.js`, facile à compléter.
+- Après un changement du site : augmenter le numéro `?v=` partout dans `docs/index.html`, pour que
+  les téléphones prennent les nouveaux fichiers.
+
+Essayer à la main avec un faux dépôt : `node outils/essai_site.mjs --serveur`
+
+Mise en ligne, une seule fois, sur github.com, dans ce dépôt : Settings > Pages (partie « Code,
+planning, and automation ») > Build and deployment > Source : Deploy from a branch > Branch : `main`,
+dossier `/docs` > Save. L'adresse apparaît sur la même page, après 10 min au plus.
 
 ## Contenu
 
@@ -280,6 +333,9 @@ La clé GitHub, une fois par appareil :
 - `lecteur/spotify_web.py` : connexion à l'API Web de Spotify (méthode PKCE,
   sans secret). Première connexion : `python3 lecteur/spotify_web.py`
 - `installation/` : script d'installation sur le Pi, services et mode d'emploi.
+- `docs/` : le site des parents. `index.html` et `style.css` : la page. `site.js` : connexion, onglets,
+  enregistrement. `regles.js` : contrôle des réglages (les mêmes que `lecteur/reglages.py`), liens
+  collés, changements de deux parents. `github.js` : demandes à GitHub. `podcasts.js` : podcasts proposés.
 - `outils/essai_3a.py` : essais de l'étape 3a.
 - `outils/essai_3g.py` : essais automatiques du volume, des boutons et des avis
   (étape 3g), sans Soloist, sans son et sans toucher au dossier `local/`.
@@ -291,8 +347,12 @@ La clé GitHub, une fois par appareil :
   date simulée et une lecture accélérée.
 - `outils/essai_wifi.py` : essais automatiques du mode configuration Wi-Fi, avec de faux
   réseaux.
-- `outils/essai_3e.py` : essais automatiques de l'échange avec le dépôt privé, avec un faux GitHub
-  sur ce Mac : aucun essai n'appelle le vrai.
+- `outils/essai_3e.py` : essais automatiques de l'échange avec le dépôt privé et des podcasts
+  retirés, avec un faux GitHub sur ce Mac : aucun essai n'appelle le vrai.
+- `outils/essai_site.mjs` : essais automatiques du site, avec un faux GitHub et un Chrome caché
+  (Node 22 ou plus récent, Google Chrome).
+- `outils/cas_reglages.json` : réglages justes et faux, avec la réponse attendue. La même liste sert
+  aux essais du lecteur et du site.
 - `outils/essais_communs.py` : faux Soloist, faux lecteur de fichiers, faux serveur de
   podcasts et lancement des groupes d'essais en même temps, pour les essais.
 

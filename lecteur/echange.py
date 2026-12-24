@@ -3,8 +3,10 @@
 - reglages.json, sur la branche main : écrit par les parents, jamais par le lecteur. Lu toutes
   les minutes quand il y a Internet. S'il n'a pas changé, GitHub répond « 304 » : c'est gratuit.
 - etat-lecteur.json (le Pi) ou etat-simulateur.json (tout autre ordinateur), sur la branche
-  etat : écrit par le lecteur, seulement si quelque chose change, au plus toutes les 5 min. Un
-  dernier dépôt est fait au début de la veille, avant la coupure du Wi-Fi.
+  etat : écrit par le lecteur, seulement si quelque chose change, au plus toutes les 5 min. Une
+  exception : chaque nouvelle version de reglages.json donne un dépôt dès qu'elle est en place,
+  pour que les parents voient vite « reçu » ou « refusé ». Les 5 min repartent de ce dépôt.
+  Un dernier dépôt est fait au début de la veille, avant la coupure du Wi-Fi.
 
 Tout se passe dans un fil à part. Il ne touche jamais à l'état du lecteur : il lui demande un
 instantané, et lui donne les réglages reçus, que le lecteur applique dans son propre fil.
@@ -29,9 +31,11 @@ FICHIER_SUIVI = "echange.json"
 PAS = 1.0                   # le fil regarde toutes les secondes s'il a du travail
 LECTURE = 60.0              # réglages lus toutes les minutes
 DEPOT = 300.0               # état déposé au plus toutes les 5 min
+RELECTURE = 15.0            # nouveaux réglages en place : l'état attend au plus 15 s les titres d'une nouvelle playlist
 EXAMEN = 30.0               # l'état a-t-il changé ? regardé toutes les 30 s, quand un dépôt est permis
 DEMARRAGE = 20.0            # premier examen : laisser le lecteur charger ses playlists
 DERNIER_DEPOT = 8.0         # au début de la veille, le Wi-Fi attend au plus 8 s le dernier dépôt
+ECART_HEURE = 120.0         # deux dates de GitHub se suivent, à 2 min près : l'heure est sûre
 ESPACER_PANNE = (60.0, 900.0)       # dépôt raté : 1 min, 2 min, 4 min... 15 min au plus
 ESPACER_REFUS = (300.0, 6 * 3600.0) # clé refusée : 5 min, 10 min, 20 min... 6 h au plus
 
@@ -51,26 +55,34 @@ class DepotPublic(Exception):
 
 
 class Echange:
-    def __init__(self, dossier, appareil, etat, appliquer, en_ligne, connexion=depot.connexion_github):
+    def __init__(self, dossier, appareil, etat, appliquer, en_ligne, en_place=lambda: (True, True),
+                 connexion=depot.connexion_github):
         self.dossier = dossier              # local/
         self.fichier_etat = f"etat-{appareil}.json"
         self.etat = etat                    # () -> état (dict), ou None si le lecteur n'est pas prêt
         self.appliquer = appliquer          # (réglages) : donnés au fil du lecteur
         self.en_ligne = en_ligne            # () -> bool
+        self.en_place = en_place            # () -> (réglages reçus appliqués, playlists relues)
         self.connexion = connexion
         recus = reglages.charger(dossier)
         self.recus, self.refuses, self._etag = recus["valeurs"], recus["refuses"], recus["etag"]
+        self.version = recus["version"]     # empreinte du dernier reglages.json lu, pour le site
+        self._heure = self._heure_sure = None   # (heure de GitHub, moment)
 
         self._depot = None                  # Depot, quand la clé est là
         self._signature_cle = None          # pour voir que le fichier de la clé a changé
         self._sha = None                    # version connue de notre fichier d'état
         self._empreinte = None              # état déposé en dernier, sans sa date
-        self._doute = None                  # (texte, empreinte) d'un dépôt coupé : reçu ou non ?
+        self._doute = None                  # (texte, empreinte, version dite) d'un dépôt coupé : reçu ou non ?
+        self._dite = self.version           # dernière version de reglages.json en place dans un état déposé
+        self._nouveaux = None               # moment où une nouvelle version est arrivée, pas encore dite
+        self._patience = 0.0                # en place : jusqu'à quand attendre les titres
         self._message = None                # dernier message affiché
         self._echecs_cle = self._echecs_depot = self._refus_lecture = 0
         self._lu = self._depose = None      # moments, pour le simulateur
         self._attendre_jusqua = 0.0         # clé refusée, ou GitHub demande d'attendre
         self._prochaine_lecture = 0.0
+        self._pause_depot = 0.0             # dépôt raté ou refusé : rien avant ce moment
         self._prochain_examen = self._prochain_depot = time.monotonic() + DEMARRAGE
         self._lire_suivi()
 
@@ -110,6 +122,20 @@ class Echange:
         self._suspendu.clear()
         self._reveil.set()
 
+    def heure_sure(self):
+        """L'heure de GitHub, ou None. Le Pi n'a pas d'horloge à pile : la sienne peut être fausse.
+        Sûre si deux lectures de suite s'accordent, et si la dernière est récente."""
+        sure = self._heure_sure
+        if sure is None or time.monotonic() - sure[1] > 5 * LECTURE:
+            return None
+        return sure[0] + time.monotonic() - sure[1]
+
+    def _comparer_heures(self):
+        avant, self._heure = self._heure, self._depot.heure
+        accord = avant and self._heure and abs(
+            (self._heure[0] - avant[0]) - (self._heure[1] - avant[1])) < ECART_HEURE
+        self._heure_sure = self._heure if accord else None
+
     def resume(self):
         """Pour le simulateur. Jamais la clé ni l'adresse du dépôt."""
         t = time.monotonic()
@@ -147,9 +173,26 @@ class Echange:
             self._prochaine_lecture = t + LECTURE
             self._essayer(self._lire_reglages, "lecture")
         t = time.monotonic()
-        if t >= max(self._prochain_examen, self._prochain_depot, self._attendre_jusqua) and not self._suspendu.is_set():
+        if t < max(self._pause_depot, self._attendre_jusqua) or self._suspendu.is_set():
+            return
+        if self._nouveaux is not None:
+            appliques, relues = self.en_place()
+            t = time.monotonic()
+            if not appliques:
+                self._patience = t + RELECTURE
+            if not appliques or not (relues or t >= self._patience):
+                if t < self._nouveaux + LECTURE:
+                    return                  # bientôt : un seul dépôt, quand tout est en place
+            elif not self._suspendu.is_set():
+                return self._essayer(self._deposer_si_change, "dépôt")
+        if t >= max(self._prochain_examen, self._prochain_depot) and not self._suspendu.is_set():
             self._prochain_examen = t + EXAMEN
             self._essayer(self._deposer_si_change, "dépôt")
+
+    def _arrivee(self):
+        """Une nouvelle version de reglages.json est lue : l'état partira dès qu'elle est en place."""
+        self._nouveaux = time.monotonic()
+        self._patience = self._nouveaux + RELECTURE
 
     def _relire_cle(self):
         """La clé peut arriver ou changer pendant que le lecteur tourne."""
@@ -165,7 +208,7 @@ class Echange:
         self._depot = Depot(*lue, connexion=self.connexion) if lue else None
         self._sha = self._doute = None
         self._echecs_cle = self._echecs_depot = self._refus_lecture = 0
-        self._attendre_jusqua = self._prochaine_lecture = 0.0
+        self._attendre_jusqua = self._pause_depot = self._prochaine_lecture = 0.0
         if lue:
             self._message = None
             print("Dépôt privé : clé trouvée", flush=True)
@@ -194,7 +237,7 @@ class Echange:
             self._attendre_jusqua = t + e.secondes
             self._dire("GitHub demande d'attendre")
         except DepotPublic:
-            self._prochain_depot = t + _espacer(ESPACER_REFUS, self._echecs_depot)
+            self._pause_depot = t + _espacer(ESPACER_REFUS, self._echecs_depot)
             self._echecs_depot += 1
             self._dire("dépôt refusé par le lecteur : ce dépôt GitHub n'est pas privé")
         except Refus as e:
@@ -210,12 +253,12 @@ class Echange:
                 self._dire("lecture : reglages.json introuvable, ou dépôt interdit à cette clé" if e.code == 404
                            else f"lecture refusée (réponse {e.code})")
             else:
-                self._prochain_depot = t + _espacer(ESPACER_REFUS, self._echecs_depot)
+                self._pause_depot = t + _espacer(ESPACER_REFUS, self._echecs_depot)
                 self._echecs_depot += 1
                 self._dire(f"dépôt de l'état refusé (réponse {e.code}) : la clé doit pouvoir écrire (Contents)")
         except (Panne, Conflit) as e:
             if quoi == "dépôt":
-                self._prochain_depot = t + _espacer(ESPACER_PANNE, self._echecs_depot)
+                self._pause_depot = t + _espacer(ESPACER_PANNE, self._echecs_depot)
                 self._echecs_depot += 1
             self._dire(f"{quoi} : {e or 'conflit'}")
 
@@ -224,26 +267,33 @@ class Echange:
     def _lire_reglages(self):
         lu = self._depot.lire(reglages.FICHIER_DEPOT, BRANCHE_REGLAGES, self._etag)
         self._lu = time.monotonic()
+        self._comparer_heures()
         if lu is None:
             return                          # pas changé
         octets, etag = lu
+        version = depot.empreinte_git(octets)
         bons, refuses = reglages.lire_octets(octets)
         # Une valeur absente ou fausse ne change rien : la dernière bonne reste.
         recus = {**self.recus, **bons}
         for r in refuses:
             if r not in self.refuses:
                 print("Dépôt privé : réglage ignoré,", r["reglage"], ":", r["raison"], flush=True)
-        self.recus, self.refuses = recus, refuses
+        nouvelle = version != self.version
+        self.recus, self.refuses, self.version = recus, refuses, version
         try:
-            reglages.garder(self.dossier, recus, refuses, etag)
+            reglages.garder(self.dossier, recus, refuses, etag, version)
         except OSError as e:
             print("Dépôt privé : réglages non gardés :", type(e).__name__, flush=True)
         self._etag = etag
         self.appliquer(recus)
+        if nouvelle:
+            self._arrivee()
 
     # État
 
     def _deposer_si_change(self):
+        # Demandé avant l'état : ce qui était en place à ce moment y est.
+        dite = self.version if self._nouveaux is None or self.en_place()[0] else self._dite
         etat = self.etat()
         if etat is None:
             return
@@ -251,23 +301,24 @@ class Echange:
         if self._doute and self._deja_recu() and not self._dernier.is_set():
             return                          # le dépôt coupé était arrivé : les 5 min comptent depuis lui
         if empreinte == self._empreinte:
+            self._dire_version(dite)
             return
         # Vérifié à chaque dépôt : l'état ne doit jamais aller dans un dépôt devenu public.
         if self._depot.infos().get("private") is not True:
             raise DepotPublic()
         texte = en_texte(etat)
-        self._doute = (texte, empreinte)    # si la réponse se perd, on saura vérifier
+        self._doute = (texte, empreinte, dite)      # si la réponse se perd, on saura vérifier
         self._ecrire(texte)
-        self._depot_fait(texte, empreinte)
+        self._depot_fait(texte, empreinte, dite)
 
     def _deja_recu(self):
         """Un dépôt a été coupé avant la réponse de GitHub : le fichier est-il arrivé ?"""
-        texte, empreinte = self._doute
+        texte, empreinte, dite = self._doute
         self._sha = self._depot.empreinte(self.fichier_etat, BRANCHE_ETAT)
         self._doute = None
         if self._sha != depot.empreinte_git(texte):
             return False
-        self._depot_fait(texte, empreinte)
+        self._depot_fait(texte, empreinte, dite)
         return True
 
     def _ecrire(self, texte):
@@ -299,25 +350,36 @@ class Echange:
             pass
         return False
 
-    def _depot_fait(self, texte, empreinte):
+    def _dire_version(self, dite):
+        self._dite = dite
+        if dite == self.version:
+            self._nouveaux = None
+
+    def _depot_fait(self, texte, empreinte, dite):
         self._sha, self._empreinte, self._doute = depot.empreinte_git(texte), empreinte, None
         self._depose = time.monotonic()
         self._prochain_depot = self._depose + DEPOT
+        self._dire_version(dite)
         try:
             tmp = self.dossier / (FICHIER_SUIVI + ".tmp")
-            tmp.write_text(json.dumps({"fichier": self.fichier_etat, "empreinte": empreinte, "moment": time.time()}))
+            tmp.write_text(json.dumps({"fichier": self.fichier_etat, "empreinte": empreinte, "moment": time.time(),
+                                       "version": dite}))
             tmp.replace(self.dossier / FICHIER_SUIVI)
         except OSError:
             pass                            # au pire, un dépôt de plus après un redémarrage
 
     def _lire_suivi(self):
-        """Après un redémarrage : ne pas déposer deux fois le même état, et garder les 5 min."""
+        """Après un redémarrage : ne pas déposer deux fois le même état, et garder les 5 min. Une
+        version de reglages.json reçue juste avant l'arrêt, et pas encore dite, le sera."""
         try:
             suivi = json.loads((self.dossier / FICHIER_SUIVI).read_text())
             if suivi["fichier"] != self.fichier_etat:
                 return
             depuis = time.time() - float(suivi["moment"])
             self._empreinte = str(suivi["empreinte"])
+            self._dite = suivi.get("version", self.version)
+            if self._dite != self.version:
+                self._arrivee()
             if 0 <= depuis < DEPOT:         # l'heure du Pi peut être fausse au démarrage
                 self._prochain_depot = max(self._prochain_depot, time.monotonic() + DEPOT - depuis)
         except (OSError, ValueError, KeyError, TypeError):
