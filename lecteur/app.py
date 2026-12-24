@@ -28,6 +28,10 @@ Deux sources de musique :
 - « spotify » : les playlists autorisées, jouées par Soloist ;
 - « local » : les fichiers du lecteur, joués sans Internet (joueur_local.py), dont les
   podcasts téléchargés automatiquement (podcasts.py).
+
+Les parents changent les réglages dans un dépôt privé, et le lecteur y dépose son état
+(echange.py). Un nouveau réglage ne coupe jamais le titre en cours ; seul un volume maximum
+plus bas s'applique tout de suite.
 """
 import json
 import queue
@@ -37,12 +41,14 @@ import traceback
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from . import config, rendu, reseau
+from . import config, reglages, rendu, reseau
 from .bibliotheque import Bibliotheque, charger_locales
 from .configuration import Configuration
+from .echange import DERNIER_DEPOT, Echange, nom_etat
+from .etat import AVIS_MAX, SIGNAUX_MAX, Etat
 from .joueur_local import creer_joueur
 from .podcasts import Podcasts
-from .signaux import Signaux
+from .signaux import Signaux, calculer_suggestions
 from .soloist import Soloist
 from .wifi import creer_wifi
 
@@ -80,12 +86,15 @@ SUIVI_SIGNAUX = 0.5       # signaux d'écoute : on regarde le titre en cours tou
 REPRISE_MIN = 360.0       # on retient la position des fichiers de plus de 6 min (histoires)
 REPRISE_RECUL = 5.0       # à la reprise, on recule de 5 s pour retrouver le fil
 SAUVER_POSITION = 10.0
+MEME_ERREUR = 3600.0      # la même erreur revenue dans l'heure n'est pas une nouvelle erreur
 IMAGES_PAR_SECONDE = 8
 
 
 class Lecteur:
     def __init__(self, sortie, cfg=None, wifi=None):
-        self.cfg = cfg or config.charger()
+        # Réglages du fichier local, puis ceux reçus du dépôt privé (gardés pour les redémarrages)
+        self.cfg = {**(cfg or config.charger()), **reglages.charger(config.LOCAL)["valeurs"]}
+        self._retenir_playlists(self.cfg["playlists"])
         self.sortie = sortie
         self.wifi = wifi or creer_wifi()
         self.q = queue.Queue()
@@ -93,6 +102,7 @@ class Lecteur:
         self.taches = ThreadPoolExecutor(max_workers=2, thread_name_prefix="tache")
         self.biblio = Bibliotheque(lambda: self.q.put(("redessiner",)))
         self.journal = config.LOCAL / "journal.jsonl"
+        self.details_avis = {}          # titre -> {"nom", "moment"} de son dernier avis, pour les parents
         self.avis = self._lire_avis()   # titre -> "aime" ou "naime_pas" (le dernier avis compte)
 
         # Écran et navigation
@@ -158,6 +168,11 @@ class Lecteur:
         self.prochain_chargement = 0.0
         self.chargement_demande = 0     # numéro de la dernière lecture des playlists demandée
         self.chargement_recu = 0        # numéro de la dernière reçue
+        self.playlists_attente = None   # nouvelles playlists des parents, pas encore appliquées
+        self.sursis = None              # (playlist retirée, titre) : ce titre peut aller jusqu'au bout
+        self.sursis_position = 0.0
+        self.derniere_erreur = None     # {"texte", "depuis"}, pour les parents
+        self.erreur_vue = 0.0
 
         self._sale = True
         self._derniere_image = 0.0
@@ -172,16 +187,26 @@ class Lecteur:
             proteges=self._proteges,
             apres_changement=lambda: self.q.put(("appel", self._recharger_playlists)))
 
+        # Échange avec le dépôt privé, dans son propre fil. Sans clé, il ne fait rien.
+        self.resume_parents = Etat(nom_etat(), config.RACINE, self.cfg["dossier_musique"])
+        self.echange = Echange(
+            config.LOCAL, nom_etat(), self.etat_pour_parents,
+            appliquer=lambda recus: self.q.put(("appel", lambda: self._nouveaux_reglages(recus))),
+            en_ligne=lambda: not self._hors_ligne())
+        self.depot_attente = None       # en veille : échéance du dernier dépôt avant de couper le Wi-Fi
+
     # Entrées
 
     def demarrer(self):
         threading.Thread(target=self._boucle, name="lecteur", daemon=True).start()
         self.podcasts.demarrer()
+        self.echange.demarrer()
 
     def arreter(self):
-        """Arrête la boucle et le fil des podcasts (fin d'un essai automatique)."""
+        """Arrête la boucle, le fil des podcasts et celui du dépôt (fin d'un essai automatique)."""
         self._fin.set()
         self.podcasts.arreter()
+        self.echange.arreter()
 
     def evenement_bouton(self, nom, appuye):
         self.q.put(("bouton", nom, appuye, time.monotonic()))
@@ -224,6 +249,7 @@ class Lecteur:
             "signaux": self._signaux_recents(),
             "suggestions": self._suggestions(),
             "configuration": self._etat_configuration(),
+            "depot": self.echange.resume(),
         }
 
     def _etat_configuration(self):
@@ -263,8 +289,9 @@ class Lecteur:
                     self.taches.submit(lambda: self.q.put(("reseau", reseau.internet_disponible())))
                 self._tick(maintenant)
                 self._dessiner_si_besoin()
-            except Exception:
+            except Exception as e:
                 traceback.print_exc()
+                self._noter_erreur(f"erreur interne ({type(e).__name__})")
 
     def _traiter(self, ev):
         genre = ev[0]
@@ -286,17 +313,21 @@ class Lecteur:
             self._simulation_hors_ligne(ev[1])
         elif genre == "appel":
             ev[1]()
+        elif genre == "lire":
+            ev[1]()
+            return                      # lecture seule : rien à redessiner
         self._sale = True
 
     def _charger_playlists(self, numero=0):
         resultat = []
-        for uri in self.cfg["playlists"]:
+        for i, uri in enumerate(self.autorisees, 1):
             try:
                 playlist = self.biblio.charger_playlist(uri)
                 playlist["source"] = "spotify"
                 resultat.append(playlist)
             except Exception as e:
                 print("Playlist non chargée :", uri, e, flush=True)
+                self._noter_erreur(f"playlist n° {i} non chargée")
         try:
             resultat += charger_locales(Path(self.cfg["dossier_musique"]))
         except Exception as e:
@@ -316,12 +347,18 @@ class Lecteur:
         ancienne = self.playlists[self.ouverte] if 0 <= self.ouverte < len(self.playlists) else None
         sel_uri = uri(self.playlists, self.sel_playlist)
         titre_sel = uri(ancienne["titres"], self.sel_titre) if ancienne else None
-        self.playlists = playlists
+        self.playlists = playlists = [self._nommer(p) for p in playlists]
         n = len(playlists)
         idx = self._index_playlist(sel_uri)
         self.sel_playlist = idx if idx is not None else min(self.sel_playlist, max(0, n - 1))
         idx = self._index_playlist(ancienne["uri"]) if ancienne else None
         self.ouverte = idx if idx is not None else min(self.ouverte, max(0, n - 1))
+        if ancienne and idx is None:
+            # La playlist ouverte n'existe plus : retour aux playlists, pas aux titres d'une autre.
+            if self.ecran == "titres":
+                self.ecran = "playlists"
+            elif self.ecran == "config" and self.ecran_avant == "titres":
+                self.ecran_avant = "playlists"
         if self.ecran == "titres" and n:
             titres = playlists[self.ouverte]["titres"]
             idx = next((i for i, t in enumerate(titres) if t["uri"] == titre_sel), None)
@@ -337,6 +374,146 @@ class Lecteur:
             if idx is not None:
                 self.sel_playlist = idx
             self.ecran = "lecture" if idx is not None and self._joue() else "playlists"
+
+    # Réglages reçus des parents (dépôt privé)
+
+    def _nouveaux_reglages(self, recus):
+        """Appelé dans le fil du lecteur. Les playlists attendent la fin d'un lancement en
+        cours : Spotify n'a pas encore dit quel titre joue."""
+        change = sorted(cle for cle, valeur in recus.items() if self.cfg.get(cle) != valeur)
+        if change:
+            print("Nouveaux réglages :", ", ".join(change), flush=True)
+        self.playlists_attente = recus.get("playlists")
+        self.cfg.update({cle: valeur for cle, valeur in recus.items() if cle != "playlists"})
+        if self.volume > self._volume_max():
+            self.volume = self._volume_max()
+            if self.fichier_volume.exists():
+                self._ecrire_volume()
+            self._appliquer_volume()
+
+    def _retenir_playlists(self, playlists):
+        """playlists : des adresses, ou {"adresse", "nom"} avec un nom choisi par les parents."""
+        self.cfg["playlists"] = playlists
+        self.autorisees = [p.get("adresse") if isinstance(p, dict) else p for p in playlists]
+        self.noms = {p["adresse"]: p["nom"] for p in playlists if isinstance(p, dict) and p.get("nom")}
+
+    def _nommer(self, playlist):
+        """Le nom affiché : celui des parents, sinon celui de Spotify."""
+        if playlist.get("source") == "local":
+            return playlist
+        nom = playlist.get("nom_spotify", playlist["nom"])
+        return {**playlist, "nom_spotify": nom, "nom": self.noms.get(playlist["uri"]) or nom}
+
+    def _appliquer_playlists(self, t):
+        if self.playlists_attente is None or t < self.transition_jusqua:
+            return
+        demandees, self.playlists_attente = self.playlists_attente, None
+        if demandees == self.cfg["playlists"]:
+            return
+        anciennes = self.autorisees
+        self._retenir_playlists(demandees)
+        nouvelles = self.autorisees
+        contexte, titre = self._contexte(), self._item_uri()
+        if contexte in nouvelles:
+            self.sursis = None              # playlist remise à temps : rien ne s'arrête
+        elif contexte in anciennes and titre and self.source == "spotify":
+            print("Playlist retirée pendant l'écoute : le titre va jusqu'au bout", flush=True)
+            self.sursis, self.sursis_position = (contexte, titre), 0.0
+        if self.dernier_ok and self.dernier_ok[0] not in nouvelles:
+            self.dernier_ok = None
+        # Les retirées disparaissent tout de suite ; les nouvelles arrivent avec la relecture.
+        # Une lecture demandée avant ce changement ne compte plus.
+        self.chargement_recu = self.chargement_demande
+        self.prochain_chargement = 0.0
+        if self.ecran != "chargement":
+            gardees = [self._playlist_par_uri(uri) for uri in nouvelles]
+            self._playlists_chargees([p for p in gardees if p]
+                                     + [p for p in self.playlists if p.get("source") == "local"])
+        self._sale = True
+
+    def _autorise(self, contexte, titre):
+        """Une playlist des parents, ou la fin du titre en cours d'une playlist retirée."""
+        return contexte in self.autorisees or (self.sursis is not None and (contexte, titre) == self.sursis)
+
+    def _suivre_sursis(self):
+        """Playlist d'un seul titre : Spotify le recommence, sans changer de titre."""
+        if not self.sursis or self._item_uri() != self.sursis[1]:
+            return
+        lecture = self._vue_lecture_spotify()
+        if not lecture:
+            return
+        position, avant = lecture["position_ms"], self.sursis_position
+        self.sursis_position = position
+        if avant > lecture["duree_ms"] - 5000 and position < avant - 5000 and not lecture["en_pause"]:
+            self._fin_sursis()
+
+    def _fin_sursis(self):
+        """Le dernier titre d'une playlist retirée est fini : la musique s'arrête, l'écran des
+        playlists revient. Un écran éteint reste éteint ; ailleurs dans les listes, elle y reste."""
+        print("Playlist retirée : titre fini -> pause", flush=True)
+        self.sursis = None
+        self.dernier_retour = time.monotonic()      # cette pause est la nôtre, pas une correction
+        self.pause_demandee = True
+        self.soloist.commande("pause")
+        if self.ecran == "lecture":
+            self.superposition = None
+            self.ecran = "playlists"
+        self._sale = True
+
+    # État pour les parents
+
+    def _noter_erreur(self, texte):
+        """Dernière erreur, pour les parents. Texte fixe seulement : le détail d'une erreur peut
+        contenir un nom de dossier ou de réseau."""
+        t = time.monotonic()
+        derniere = self.derniere_erreur
+        if not derniere or derniere["texte"] != texte or t - self.erreur_vue > MEME_ERREUR:
+            self.derniere_erreur = {"texte": texte, "depuis": time.strftime("%Y-%m-%dT%H:%M")}
+        self.erreur_vue = t
+
+    def _instantane(self):
+        """Ce que les parents verront, lu dans le fil du lecteur. Rien de long ici."""
+        titre = self._titre_pour_signaux()
+        presents = self._presents()
+        avis = []
+        for uri in reversed(self.details_avis):
+            if len(avis) >= AVIS_MAX:
+                break
+            avis.append({"titre": uri, "avis": self.avis[uri], **self.details_avis[uri],
+                         "playlist": presents.get(uri, {}).get("playlist")})
+        regles = {cle: self.cfg.get(cle, config.DEFAUT[cle]) for cle in reglages.ACCEPTES}
+        return {
+            "veille": self.ecran == "veille",
+            "lecture": {"titre": titre["uri"], "nom": titre["nom"], "playlist": titre["playlist"],
+                        "etat": "lecture" if titre["joue"] else "pause", "source": self.source} if titre else None,
+            "volume": self.volume,
+            "spotify": {"soloist": self.soloist_ok, "connecte": bool(self.spotify_connecte)},
+            "reglages": regles,
+            "avis": avis,
+            "signaux": [{**ev, "playlist": self._nom_actuel(ev, presents)} for ev in self.signaux.recents(SIGNAUX_MAX)],
+            "erreur": self.derniere_erreur,
+            "pret": self.ecran != "chargement",
+        }, (list(self.signaux.evenements), dict(self.avis), presents)
+
+    def _nom_actuel(self, ev, presents):
+        """Un ancien signal garde le nom de sa playlist à ce moment-là : on donne celui affiché
+        aujourd'hui, ou aucun si la playlist n'est plus là."""
+        nom = ev.get("playlist")
+        for p in self.playlists if nom else []:
+            if nom in (p["nom"], p.get("nom_spotify")):
+                return p["nom"]
+        return presents.get(ev.get("titre"), {}).get("playlist")
+
+    def etat_pour_parents(self):
+        """Appelé par un autre fil : l'état à déposer, ou None si le lecteur n'est pas prêt."""
+        lu, fait = [], threading.Event()
+        self.q.put(("lire", lambda: (lu.append(self._instantane()), fait.set())))
+        if not fait.wait(5):
+            return None
+        vu, ecoute = lu[0]
+        if not vu["pret"]:
+            return None
+        return self.resume_parents.construire(vu, calculer_suggestions(*ecoute), self.echange.refuses)
 
     # Internet
 
@@ -408,6 +585,7 @@ class Lecteur:
             self.etat["position"] = ev.get("position")
         elif t == "error":
             print("Soloist :", ev.get("message"), flush=True)
+            self._noter_erreur("Soloist a signalé une erreur")
             if ev.get("message") == "command requires authentication":
                 self._connexion_spotify(False)
             return
@@ -456,7 +634,7 @@ class Lecteur:
             return
         contexte = self._contexte()
         titre = self._item_uri()
-        if contexte in self.cfg["playlists"]:
+        if contexte in self.autorisees:
             # Le titre peut changer juste avant la playlist : on ne garde que les titres connus.
             if titre and self._titre_connu(contexte, titre):
                 self.dernier_ok = (contexte, titre)
@@ -467,12 +645,20 @@ class Lecteur:
                 self.soloist.commande("set_shuffle", enabled=False)
             if options and options.get("repeat") != "context":
                 self.soloist.commande("set_repeat_context", enabled=True)
+        elif self.sursis and contexte == self.sursis[0]:
+            # Playlist retirée pendant l'écoute : ce titre va jusqu'au bout, pas le suivant.
+            if titre == self.sursis[1]:
+                if self.etat.get("status") == "playing":
+                    self.derniere_ecoute = maintenant
+            elif titre:
+                self._fin_sursis()
         elif maintenant < self.transition_jusqua:
             # Le lecteur vient de lancer sa musique : Spotify change le titre puis la playlist,
             # et l'état est mélangé pendant un instant. On attend la fin du changement.
             pass
         elif (contexte or titre) and maintenant - self.dernier_retour > 3:
             self.dernier_retour = maintenant
+            self.sursis = None
             elle_ecoutait = maintenant - self.derniere_ecoute < 15
             print("Contenu non autorisé :", contexte or titre,
                   "-> retour à sa musique" if elle_ecoutait else "-> pause", flush=True)
@@ -488,6 +674,7 @@ class Lecteur:
     def _jouer(self, contexte, titre_uri=None):
         """Démarre une playlist Spotify à un titre précis : API Web d'abord, contournement sinon."""
         self._pause_locale()
+        self.sursis = None              # elle a choisi autre chose
         self.source = "spotify"
         self.pause_demandee = False
         self.transition_jusqua = time.monotonic() + 4.0
@@ -542,8 +729,10 @@ class Lecteur:
         duree = self.joueur.ouvrir(titre["chemin"], position, self.volume / 100)
         if duree is None:
             print("Fichier illisible :", titre["chemin"], flush=True)
+            self._noter_erreur(f"fichier illisible : {titre['nom']}")
             return False
         self.joueur.jouer()
+        self.sursis = None              # elle a choisi autre chose
         self.source = "local"
         self.local = {"playlist": playlist["uri"], "index": idx_titre, "uri": titre["uri"],
                       "duree": duree, "position": position, "joue": True}
@@ -621,6 +810,7 @@ class Lecteur:
         chemin = next((t["chemin"] for t in playlist["titres"] if t["uri"] == self.local["uri"]), None) \
             if playlist else None
         print("Lecteur audio arrêté : nouvelle tentative", flush=True)
+        self._noter_erreur("le lecteur audio s'est arrêté")
         if chemin and self.joueur.ouvrir(chemin, self.local["position"], self.volume / 100) is not None:
             self.joueur.jouer()
             self.pannes_joueur = 0
@@ -694,8 +884,10 @@ class Lecteur:
     def _tick(self, t):
         self._suivre_local(t)
         self._suivre_selection(t)
+        self._appliquer_playlists(t)
         if t >= self.prochain_signal:
             self.prochain_signal = t + SUIVI_SIGNAUX
+            self._suivre_sursis()
             self.signaux.suivre(self._titre_pour_signaux(), t)
         if "X" in self.appuis and "Y" in self.appuis and self.ecran not in AU_REPOS:
             debut = max(self.appuis["X"], self.appuis["Y"])
@@ -914,10 +1106,8 @@ class Lecteur:
         }
         with open(self.journal, "a", encoding="utf-8") as f:
             f.write(json.dumps(entree, ensure_ascii=False) + "\n")
-        if uri and retire:
-            self.avis.pop(uri, None)
-        elif uri:
-            self.avis[uri] = avis
+        if uri:
+            self._retenir_avis(self.avis, entree)
         genre = "coeur" if positif else "triste"
         self.superposition = (genre + "_retire" if retire else genre, time.monotonic())
         self._sale = True
@@ -988,6 +1178,8 @@ class Lecteur:
         self.allume = False
         self._sale = True
         self.podcasts.suspendre()   # aucune nouvelle vérification de podcast en veille
+        self.echange.veille()       # un dernier dépôt de l'état, puis plus rien
+        self.depot_attente = time.monotonic() + DERNIER_DEPOT
         self.wifi_attente = time.monotonic() + self._minutes("attente_podcasts", ATTENTE_PODCASTS)
         self._wifi_en_veille(time.monotonic())
 
@@ -1007,6 +1199,7 @@ class Lecteur:
         self._tout_mettre_en_pause()
         self.podcasts.suspendre()
         self.podcasts.interrompre()     # le Wi-Fi va changer : le téléchargement reprendra après
+        self.echange.suspendre()
         self.ecran, self.allume = "config", True
         conf = Configuration(self.wifi, reseau.internet_disponible,
                              lambda accepte: self.q.put(("appel", lambda: self._fin_configuration(conf, accepte))))
@@ -1026,6 +1219,7 @@ class Lecteur:
         self.dernier_appui = time.monotonic()
         self.prochaine_verification = 0.0       # on cherche Internet dès que le Wi-Fi est revenu
         self.podcasts.reprendre()
+        self.echange.reprendre()
         self._sale = True
 
     def _wifi_en_veille(self, t):
@@ -1033,6 +1227,8 @@ class Lecteur:
         l'attente maximale, le téléchargement est arrêté proprement (il reprendra après le
         réveil), puis le Wi-Fi est coupé."""
         if self.ecran != "veille" or self.wifi_attente is None:
+            return
+        if self.echange.occupe and t < self.depot_attente:
             return
         if self.podcasts.occupe:
             if t < self.wifi_attente:
@@ -1057,6 +1253,7 @@ class Lecteur:
             self.wifi.rallumer()
             self.prochaine_verification = 0.0   # on vérifie Internet dès que le Wi-Fi est revenu
         self.podcasts.reprendre()
+        self.echange.reprendre()
 
     def _proteges(self):
         """Appelé par le fil des podcasts avant d'effacer : les titres à ne jamais effacer
@@ -1122,15 +1319,20 @@ class Lecteur:
                         entree = json.loads(ligne)
                     except ValueError:
                         continue
-                    if not entree.get("titre"):
-                        continue
-                    if entree.get("avis") in ("aime", "naime_pas"):
-                        avis[entree["titre"]] = entree["avis"]
-                    elif entree.get("avis") == "retire":
-                        avis.pop(entree["titre"], None)
+                    if entree.get("titre"):
+                        self._retenir_avis(avis, entree)
         except FileNotFoundError:
             pass
         return avis
+
+    def _retenir_avis(self, avis, entree):
+        uri = entree["titre"]
+        self.details_avis.pop(uri, None)        # le plus récent est toujours à la fin
+        if entree.get("avis") in ("aime", "naime_pas"):
+            avis[uri] = entree["avis"]
+            self.details_avis[uri] = {"nom": entree.get("nom"), "moment": entree.get("moment")}
+        else:
+            avis.pop(uri, None)
 
     def _contexte(self):
         return (self.etat.get("context") or {}).get("uri")
@@ -1160,7 +1362,7 @@ class Lecteur:
     def _peut_revenir(self):
         if self.source == "local":
             return bool(self.local)
-        return self._contexte() in self.cfg["playlists"]
+        return self._autorise(self._contexte(), self._item_uri())
 
     def _playlist_par_uri(self, uri):
         return next((p for p in self.playlists if p["uri"] == uri), None)
@@ -1190,7 +1392,7 @@ class Lecteur:
     def _vue_lecture_spotify(self):
         item = self.etat.get("item") or {}
         # On ne montre que sa musique : jamais la pochette d'un contenu non autorisé.
-        if not item.get("uri") or self._contexte() not in self.cfg["playlists"]:
+        if not item.get("uri") or not self._autorise(self._contexte(), item["uri"]):
             return None
         deco = item.get("decorations") or {}
         couvertures = (deco.get("visual_identity") or {}).get("cover") or []

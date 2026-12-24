@@ -32,7 +32,13 @@ machine virtuelle Debian 13 avec 512 Mo de mémoire, pas encore sur un vrai Pi.
 
 4. Dans l'application Spotify, sur le même Wi-Fi, choisir l'appareil « Lecteur ». Soloist
    garde ensuite la session.
-5. Redémarrer le Pi : `sudo reboot`. Tout démarre seul, sans connexion.
+5. Enregistrer la clé GitHub du dépôt privé (réglages et état), sans `sudo` :
+
+       installation/cle-depot.sh
+
+   Créer la clé : voir « Réglages à distance et état » dans le README du dépôt. Résultat attendu :
+   le nom du dépôt trouvé, puis « Clé enregistrée ». Le lecteur la prend seul.
+6. Redémarrer le Pi : `sudo reboot`. Tout démarre seul, sans connexion.
 
 ## Mettre à jour
 
@@ -52,7 +58,8 @@ Une version de Soloist expire 90 jours après sa fabrication. Pour prendre la de
 ## Où sont les choses
 
 - `/opt/lecteur` : le code. Le lecteur n'y écrit rien.
-- `/donnees/lecteur` : réglages, avis, signaux, positions (le dossier `local/` du lecteur).
+- `/donnees/lecteur` : réglages, avis, signaux, positions et clé GitHub (le dossier `local/` du
+  lecteur), lisible par le seul compte `lecteur`.
 - `/donnees/musique` : les fichiers audio et les podcasts.
 - `/donnees/soloist` : clé et session Spotify, lisibles par le seul compte `lecteur`.
 - `/donnees/soloist-cache` : tampon de lecture de Soloist, 500 Mo au plus.

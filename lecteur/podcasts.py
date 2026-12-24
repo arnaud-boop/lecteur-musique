@@ -203,6 +203,10 @@ def _extension(episode):
     return TYPES.get(episode["type"].split(";")[0], ".mp3")
 
 
+def _sans_protocole(flux):
+    return re.sub(r"^https?://", "", flux or "", flags=re.IGNORECASE)
+
+
 def _lire_json(fichier):
     try:
         donnees = json.loads(fichier.read_text(encoding="utf-8"))
@@ -375,21 +379,29 @@ class Podcasts:
     # Dossiers
 
     def _trouver(self, flux):
-        """Le dossier de ce podcast et son .podcast.json, ou None."""
+        """Le dossier de ce podcast et son .podcast.json, ou None. La même adresse en http et en
+        https est le même podcast ; si les deux dossiers existent, l'adresse exacte passe avant."""
         if not self.dossier.is_dir():
             return None
+        voisin = None
         for sous in self.dossier.iterdir():
             if sous.is_dir() and not sous.name.startswith("."):
                 manif = _lire_json(sous / MANIFESTE)
-                if manif and manif.get("flux") == flux:
+                if manif and _sans_protocole(manif.get("flux")) == _sans_protocole(flux):
                     manif.setdefault("episodes", {})
-                    return sous, manif
-        return None
+                    if manif["flux"] == flux:
+                        return sous, manif
+                    voisin = voisin or (sous, manif)
+        return voisin
 
     def _dossier_podcast(self, flux, nom):
         """Dossier existant (même si le titre du podcast a changé), sinon un nouveau."""
         trouve = self._trouver(flux)
         if trouve:
+            dossier, manif = trouve
+            if manif["flux"] != flux:           # http devenu https : même dossier, nouvelle adresse
+                manif["flux"] = flux
+                _ecrire_json(dossier / MANIFESTE, manif)
             return trouve
         base = _nom_dossier(nom)
         dossier, k = self.dossier / base, 2

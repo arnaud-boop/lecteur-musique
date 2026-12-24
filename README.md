@@ -178,6 +178,81 @@ Chaque podcast devient une playlist hors ligne, par exemple pour l'avion.
 - Le nom d'un fichier téléchargé ne change jamais (les avis et les reprises l'utilisent).
   Le fichier caché `.podcast.json` du dossier garde la liste des épisodes téléchargés.
 
+## Réglages à distance et état (dépôt privé)
+
+Les parents changent les réglages dans un dépôt GitHub privé, et le lecteur y dépose son état.
+Sans clé enregistrée, rien de tout cela ne marche, et le lecteur garde `local/lecteur.json`.
+
+Réglages : fichier `reglages.json`, branche `main`, écrit par les parents, jamais par le lecteur.
+
+```json
+{
+  "playlists": ["spotify:playlist:...", {"adresse": "spotify:playlist:...", "nom": "Nom affiché"}],
+  "podcasts": ["https://...", {"flux": "https://...", "nom": "Nom affiché"}],
+  "episodes_par_podcast": 20,
+  "volume": 30,
+  "volume_max": 100,
+  "veille_sans_musique": 30,
+  "veille_avec_musique": 120,
+  "attente_podcasts": 30
+}
+```
+
+- Le lecteur le lit toutes les minutes quand il a Internet. Un réglage absent ne change rien.
+- Limites : 1 à 50 playlists, 30 podcasts au plus (adresses `https://`), 1 à 100 épisodes, volumes
+  de 0 à 100, veilles de 5 à 720 min, attente des podcasts de 0 à 240 min.
+- Nom affiché d'une playlist ou d'un podcast : facultatif, 60 caractères au plus. Sans lui, la
+  playlist garde son nom de Spotify. Nom de playlist faux : seul le nom est
+  ignoré. Nom de podcast faux : la nouvelle liste des podcasts est refusée.
+- Changer le nom ou l'ordre des playlists ne touche ni à la musique, ni aux cœurs, ni aux signaux.
+  L'état donne le nom affiché, jamais celui de Spotify.
+- La même adresse de podcast en `http://` et en `https://` est le même podcast : son dossier et ses
+  épisodes sont gardés.
+- Un réglage faux est ignoré seul : l'ancien reste, et l'état dit pourquoi. Les réglages
+  techniques (nom de l'appareil, adresse de Soloist, dossier de musique) sont refusés.
+- Les réglages reçus sont gardés dans `local/reglages_recus.json` et passent avant
+  `local/lecteur.json`, même sans Internet et après un redémarrage. Pour revenir au fichier
+  local : écrire `{}` dans `reglages.json`, arrêter le lecteur, effacer `reglages_recus.json`.
+- Un nouveau réglage ne coupe jamais le titre en cours. Exception : un volume maximum plus bas
+  s'applique tout de suite. `volume` est le volume de départ : il ne sert plus dès qu'elle a
+  réglé le volume elle-même.
+- Playlist retirée pendant l'écoute : elle disparaît de la liste, le titre en cours va jusqu'au
+  bout (même après une pause ou une veille), puis la musique s'arrête et l'écran des playlists
+  revient. Un court début du titre suivant peut s'entendre : il ne compte dans aucun signal.
+- Podcast retiré : il n'est plus mis à jour, mais ses épisodes restent. Moins d'épisodes par
+  podcast : les plus anciens sont effacés à la prochaine vérification du podcast (6 h au plus),
+  sauf ceux qui ont un cœur.
+
+État : fichier `etat-lecteur.json` (le Pi) ou `etat-simulateur.json` (le Mac), sur la branche
+`etat`, qui n'a aucun lien avec `main`. On peut l'effacer sans risque : le lecteur la recrée.
+
+- Contenu : date, titre et playlist en cours, lecture ou pause, veille, volume, réglages appliqués
+  et refusés, 100 derniers avis, 30 derniers signaux, suggestions, connexion Spotify, versions du
+  code et de Soloist, place libre, dernière erreur. 60 Ko au plus.
+- Jamais : nom de réseau, mot de passe, clé, nom de compte, ni ce qui suit « ? » dans l'adresse
+  d'un podcast.
+- Déposé seulement si quelque chose change (la date et la place libre seules ne comptent pas), au plus toutes les
+  5 min, plus une fois au début de la veille : le Wi-Fi attend ce dépôt 8 s au plus. Rien pendant
+  la veille ni pendant le mode configuration.
+- Le lecteur vérifie avant chaque dépôt que le dépôt GitHub est privé. Sinon, il ne dépose rien.
+- Dans le simulateur, http://127.0.0.1:8090/etat-parents montre l'état tel qu'il serait déposé.
+
+La clé GitHub, une fois par appareil :
+
+1. Sur github.com : photo de profil > Settings > Developer settings > Personal access tokens >
+   Fine-grained tokens > Generate new token.
+2. Resource owner : le compte du dépôt. Repository access : Only select repositories, puis
+   seulement le dépôt privé. Permissions, Repository permissions : Contents, « Read and write »
+   (Metadata, « Read-only », s'ajoute seul). Rien d'autre.
+3. Generate token, copier la clé, puis dans Terminal : `installation/cle-depot.sh`
+
+- La clé est rangée dans `local/cle_depot.json`, lisible par ce seul compte. Elle part seulement
+  vers api.github.com, en https. Une redirection n'est jamais suivie.
+- Clé refusée ou expirée : le lecteur continue avec ses réglages, essaie de moins en moins souvent
+  (5 min, puis 10 min, jusqu'à 6 h) et le dit dans son journal. Relancer le script avec une
+  nouvelle clé suffit, sans redémarrer.
+- Appareil perdu : supprimer sa clé sur GitHub, dans la même page.
+
 ## Contenu
 
 - `lecteur/app.py` : écrans, boutons et protections.
@@ -195,6 +270,13 @@ Chaque podcast devient une playlist hors ligne, par exemple pour l'avion.
 - `lecteur/wifi_nm.py` : le même, sur le Pi, avec NetworkManager.
 - `lecteur/configuration.py`, `lecteur/page_wifi.py`, `lecteur/codeqr.py` : déroulement du mode
   configuration, page du téléphone et codes QR.
+- `lecteur/echange.py` : échange avec le dépôt privé, dans un fil à part.
+- `lecteur/depot.py` : demandes à GitHub et rangement de la clé.
+- `lecteur/reglages.py` : contrôle des réglages reçus.
+- `lecteur/etat.py` : contenu de l'état déposé.
+- `lecteur/cle_depot.py` : vérification et enregistrement de la clé, lancé par
+  `installation/cle-depot.sh`.
+- `lecteur/version.txt` : rempli par `git archive` avec le numéro et la date du commit.
 - `lecteur/spotify_web.py` : connexion à l'API Web de Spotify (méthode PKCE,
   sans secret). Première connexion : `python3 lecteur/spotify_web.py`
 - `installation/` : script d'installation sur le Pi, services et mode d'emploi.
@@ -209,6 +291,8 @@ Chaque podcast devient une playlist hors ligne, par exemple pour l'avion.
   date simulée et une lecture accélérée.
 - `outils/essai_wifi.py` : essais automatiques du mode configuration Wi-Fi, avec de faux
   réseaux.
+- `outils/essai_3e.py` : essais automatiques de l'échange avec le dépôt privé, avec un faux GitHub
+  sur ce Mac : aucun essai n'appelle le vrai.
 - `outils/essais_communs.py` : faux Soloist, faux lecteur de fichiers, faux serveur de
   podcasts et lancement des groupes d'essais en même temps, pour les essais.
 
@@ -220,6 +304,9 @@ Le dossier `local/` est ignoré par Git. Il contient :
 - `spotify_token.json` : le jeton Spotify
 - `lecteur.json` : nom de Soloist, volume de départ, volume maximum, playlists autorisées,
   podcasts, durées de la veille
+- `cle_depot.json` : l'adresse du dépôt privé et la clé GitHub, lisible par ce seul compte
+- `reglages_recus.json` : les derniers bons réglages reçus du dépôt privé
+- `echange.json` : la date et l'empreinte du dernier état déposé
 - `volume.json` : le dernier volume qu'elle a choisi
 - `journal.jsonl` : les « j'aime », les « je n'aime pas » et les avis retirés (le
   dernier avis d'un titre compte)

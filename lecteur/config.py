@@ -1,7 +1,7 @@
 """Réglages du lecteur.
 
-Les réglages sont dans local/lecteur.json (hors de Git). Plus tard, ils
-viendront du dépôt privé lecteur-musique-data.
+Les réglages de départ sont dans local/lecteur.json (hors de Git), que le lecteur ne réécrit
+jamais. Ceux que les parents changent dans le dépôt privé passent avant (voir reglages.py).
 """
 import json
 from pathlib import Path
