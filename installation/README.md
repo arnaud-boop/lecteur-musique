@@ -24,6 +24,16 @@ machine virtuelle Debian 13 avec 512 Mo de mémoire, pas encore sur un vrai Pi.
    Résultat attendu : `== Terminé`, et les services `pipewire`, `wireplumber` et `lecteur` en
    `running`. `soloist` redémarre en boucle tant que sa clé n'est pas enregistrée : c'est normal.
 
+   La première fois, la dernière ligne dit `REDÉMARRER LE PI`. Le script a réglé la carte Pirate
+   Audio dans `/boot/firmware/config.txt`. Redémarrer avec `sudo reboot`, attendre 1 min, puis se
+   reconnecter. L'écran reste noir pendant le démarrage du système, puis montre « Chargement ».
+
+   Contrôler la carte (écran, boutons, son très faible, vitesse), sans Spotify ni Internet :
+
+       systemctl --user stop lecteur
+       python3 ~/depot/outils/controle_materiel.py
+       systemctl --user start lecteur
+
 3. Enregistrer la clé API de Soloist, une seule fois. Dans Terminal, sur le Pi, sans `sudo` :
 
        installation/cle-soloist.sh
@@ -32,13 +42,22 @@ machine virtuelle Debian 13 avec 512 Mo de mémoire, pas encore sur un vrai Pi.
 
 4. Dans l'application Spotify, sur le même Wi-Fi, choisir l'appareil « Lecteur ». Soloist
    garde ensuite la session.
-5. Enregistrer la clé GitHub du dépôt privé (réglages et état), sans `sudo` :
+5. Autoriser le lecteur à lire les playlists. Sur le Mac, dans le dossier du dépôt, copier
+   l'identifiant de l'application Spotify, puis lancer la connexion par un tunnel :
+
+       scp local/config.json lecteur@ADRESSE_DU_PI:/donnees/lecteur/config.json
+       ssh -t -L 8888:127.0.0.1:8888 lecteur@ADRESSE_DU_PI 'cd /opt/lecteur && python3 lecteur/spotify_web.py'
+
+   Le Pi affiche une adresse : l'ouvrir dans le navigateur du Mac, dans les 5 min. Résultat attendu :
+   « Connexion réussie ». Les playlists arrivent seules en quelques secondes, sans redémarrer.
+   Quand l'autorisation expire, le site des parents le dit : refaire seulement la deuxième commande.
+6. Enregistrer la clé GitHub du dépôt privé (réglages et état), sans `sudo` :
 
        installation/cle-depot.sh
 
    Créer la clé : voir « Réglages à distance et état » dans le README du dépôt. Résultat attendu :
    le nom du dépôt trouvé, puis « Clé enregistrée ». Le lecteur la prend seul.
-6. Redémarrer le Pi : `sudo reboot`. Tout démarre seul, sans connexion.
+7. Redémarrer le Pi : `sudo reboot`. Tout démarre seul, sans connexion.
 
 ## Mettre à jour
 
@@ -55,8 +74,16 @@ Une version de Soloist expire 90 jours après sa fabrication. Pour prendre la de
     journalctl --user -u lecteur -u soloist -n 50
     wpctl status                  # la sortie audio choisie a une étoile
 
+Dans le journal du lecteur, attendu : `Pirate Audio, écran : prêt` et `Pirate Audio, boutons : prêt`.
+Sinon, la ligne dit ce qui manque et quoi faire. « écran : prêt » veut dire que le système a ouvert
+l'écran, pas que l'image se voit : seul l'outil de contrôle le montre.
+
 ## Où sont les choses
 
+- `/boot/firmware/config.txt` : réglages de démarrage du Pirate Audio, entre « Lecteur, début » et
+  « Lecteur, fin ». Le script met en commentaire les lignes qui diraient autre chose, et coupe le son
+  de la prise HDMI. L'ancien fichier est gardé à côté (`config.txt.avant-` et la date). Si le Pi ne
+  démarre plus : mettre la carte SD dans le Mac, et remettre cette copie à la place de `config.txt`.
 - `/opt/lecteur` : le code. Le lecteur n'y écrit rien.
 - `/donnees/lecteur` : réglages, avis, signaux, positions et clé GitHub (le dossier `local/` du
   lecteur), lisible par le seul compte `lecteur`.

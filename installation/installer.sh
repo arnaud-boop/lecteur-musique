@@ -18,12 +18,15 @@ DONNEES=/donnees
 CODE=/opt/lecteur
 SOLOIST=/usr/local/bin/soloist
 SOLOIST_URL=https://soloist-builds.spotifycdn.com/soloist_release_arm64.tar.gz   # adresse officielle de Spotify
+CONFIG_PI=/boot/firmware/config.txt              # lu par le Pi au démarrage
+REDEMARRER=/run/lecteur-redemarrer               # /run se vide à chaque démarrage
 SOURCE=$(cd "$(dirname "$0")/.." && pwd)
 
 # Sans les paquets « recommandés » : le Pi Zero 2 W a 512 Mo de mémoire.
 PAQUETS=(
     ca-certificates curl
     python3 python3-pil fonts-dejavu-core      # le lecteur et le dessin de son écran
+    python3-spidev python3-libgpiod            # l'écran et les boutons du Pirate Audio
     mpv                                        # lecture des fichiers
     pipewire pipewire-bin wireplumber          # le son
     dbus-user-session libpam-systemd           # session du compte, sans personne de connecté
@@ -137,10 +140,26 @@ sysctl -q -p /etc/sysctl.d/90-lecteur.conf
 echo "Prêt."
 
 
+etape "Écran, boutons et son du Pirate Audio"
+if [ -f "$CONFIG_PI" ]; then
+    resultat=$(python3 -I "$SOURCE/installation/config_txt.py" "$CONFIG_PI")
+    echo "$CONFIG_PI : $resultat"
+    [ "$resultat" = "inchangé" ] || touch "$REDEMARRER"
+else
+    echo "Pas de $CONFIG_PI : ce n'est pas un Raspberry Pi, rien à régler."
+fi
+
+
 etape "Démarrage automatique"
 # audio : accès à la carte son ; pipewire : priorité pour le son ; systemd-journal : lire les messages
+# gpio : boutons ; spi : écran (ces deux groupes existent seulement sur Raspberry Pi OS)
 avant=$(id -nG "$COMPTE")
 usermod -aG audio,pipewire,systemd-journal "$COMPTE"
+for groupe in gpio spi; do
+    if getent group "$groupe" >/dev/null; then
+        usermod -aG "$groupe" "$COMPTE"
+    fi
+done
 install -m 644 "$SOURCE/installation/lecteur.service" "$SOURCE/installation/soloist.service" /etc/systemd/user/
 systemctl --global enable --quiet pipewire.socket pipewire.service wireplumber.service lecteur.service
 if [ $avec_soloist = oui ]; then
@@ -167,4 +186,7 @@ session systemctl --user --no-pager --plain list-units pipewire.service wireplum
 etape "Terminé"
 if [ $avec_soloist = oui ] && [ ! -e "$DONNEES/soloist/credentials/api_key" ]; then
     echo "Il reste à enregistrer la clé API de Soloist, une seule fois, sans sudo : installation/cle-soloist.sh"
+fi
+if [ -e "$REDEMARRER" ]; then
+    echo "REDÉMARRER LE PI : sudo reboot (avant cela, l'écran, les boutons et le son ne marchent pas)"
 fi

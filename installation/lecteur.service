@@ -12,9 +12,13 @@ WorkingDirectory=/opt/lecteur
 Environment=PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
 # Le vrai Wi-Fi, par NetworkManager (sans cette ligne : Wi-Fi simulé)
 Environment=LECTEUR_WIFI=networkmanager
+# Le vrai écran et les vrais boutons (sans cette ligne : le simulateur, sur http://127.0.0.1:8090)
+Environment=LECTEUR_ECRAN=pirate-audio
 ExecStart=/usr/bin/python3 -m lecteur
 Restart=always
 RestartSec=2
+# À l'arrêt, le lecteur éteint d'abord son écran. On n'attend pas la fin d'une demande à Internet.
+TimeoutStopSec=5
 
 [Install]
 WantedBy=default.target

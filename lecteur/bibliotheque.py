@@ -18,12 +18,13 @@ from pathlib import Path
 from PIL import Image
 
 from . import config
-from .spotify_web import api
+from .spotify_web import SansAutorisation, api
 
 ATTENTE_APRES_ECHEC = 30  # secondes avant de réessayer une image
 EXTENSIONS_AUDIO = {".mp3", ".m4a", ".aac", ".flac", ".ogg", ".opus", ".wav", ".aif", ".aiff"}
 POCHETTES = ("cover.jpg", "cover.jpeg", "cover.png", "folder.jpg", "folder.png", "pochette.jpg", "pochette.png")
 DOSSIERS_IGNORES = {"retirés", "retires"}
+RAISON_AUTORISATION = "le lecteur n'a pas l'autorisation de Spotify, ou elle a expiré : refaire sa connexion à Spotify"
 
 
 def _id(uri):
@@ -126,6 +127,8 @@ class SpotifyRefuse(RuntimeError):
 
 def raison_spotify(erreur):
     """Pourquoi une playlist n'a pas été lue, pour les parents."""
+    if isinstance(erreur, SansAutorisation):
+        return RAISON_AUTORISATION
     if getattr(erreur, "code", None) in (400, 403, 404):
         return "Spotify refuse cette playlist : elle n'existe plus, ou elle n'est ni à toi ni collaborative"
     return "Spotify n'a pas donné cette playlist au dernier essai"
@@ -189,7 +192,7 @@ class Bibliotheque:
         except Exception as e:
             if fichier.exists():
                 playlist = json.loads(fichier.read_text())
-                if isinstance(e, SpotifyRefuse) and e.code in (400, 403, 404):
+                if isinstance(e, SansAutorisation) or (isinstance(e, SpotifyRefuse) and e.code in (400, 403, 404)):
                     playlist["erreur"] = raison_spotify(e)  # pas une simple coupure : les parents doivent le savoir
                 return playlist
             raise

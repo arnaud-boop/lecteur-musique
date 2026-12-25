@@ -1,7 +1,7 @@
 """Cœur du lecteur : écrans, boutons, protections et écoute hors ligne.
 
-Le même code tourne sur le Mac (simulateur) et sur le Pi. Seule la « sortie »
-change : elle reçoit les images à afficher avec `afficher(image, allume)`.
+Le même code tourne sur le Mac (simulateur.py) et sur le Pi (pirate_audio.py). Seule la
+« sortie » change : elle reçoit les images à afficher avec `afficher(image, allume)`.
 Les boutons arrivent par `evenement_bouton(nom, appuye)`.
 
 Boutons : A en haut à gauche, B en bas à gauche, X en haut à droite,
@@ -42,8 +42,8 @@ import traceback
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from . import config, reglages, rendu, reseau
-from .bibliotheque import Bibliotheque, charger_locales, raison_spotify
+from . import config, reglages, rendu, reseau, spotify_web
+from .bibliotheque import RAISON_AUTORISATION, Bibliotheque, charger_locales, raison_spotify
 from .configuration import Configuration
 from .echange import DERNIER_DEPOT, Echange, nom_etat
 from .etat import AVIS_MAX, SIGNAUX_MAX, Etat
@@ -75,6 +75,7 @@ DUREES_SUPERPOSITION = {"coeur": DUREE_COEUR, "coeur_retire": DUREE_COEUR,
                         "triste": DUREE_TRISTE, "triste_retire": DUREE_TRISTE,
                         "volume": DUREE_VOLUME}
 RECHARGER_PLAYLISTS = 600.0
+VERIFIER_AUTORISATION = 2.0   # sans autorisation de Spotify : on regarde si elle vient d'arriver
 VERIFIER_INTERNET = 30.0
 ARRET_PODCASTS = 60.0     # en veille, après l'attente maximale : temps laissé au téléchargement pour s'arrêter
 PAUSE_EN_VEILLE = 1.0     # en veille, on redemande la pause à Soloist au plus une fois par seconde
@@ -174,6 +175,8 @@ class Lecteur:
         self.silence_jusqua = 0.0   # pendant le contournement, on ne corrige pas le volume
         self.transition_jusqua = 0.0  # juste après un lancement, on ne juge pas la playlist
         self.prochain_chargement = 0.0
+        self.sans_autorisation = None   # playlists pas lues faute d'autorisation : empreinte du jeton à ce moment
+        self.prochaine_autorisation = 0.0
         self.chargement_demande = 0     # numéro de la dernière lecture des playlists demandée
         self.chargement_recu = 0        # numéro de la dernière reçue
         self.playlists_attente = None   # nouvelles playlists des parents, pas encore appliquées
@@ -224,6 +227,10 @@ class Lecteur:
 
     def simuler_hors_ligne(self, hors_ligne):
         self.q.put(("simulation", bool(hors_ligne)))
+
+    def signaler_erreur(self, texte):
+        """Appelé par la sortie (écran ou boutons en panne) : pour les parents, texte fixe seulement."""
+        self.q.put(("appel", lambda: self._noter_erreur(texte)))
 
     def resume(self):
         """Petit résumé de l'état, pour les essais automatiques et le simulateur."""
@@ -293,6 +300,11 @@ class Lecteur:
                     self.prochain_chargement = maintenant + RECHARGER_PLAYLISTS
                     self.chargement_demande += 1
                     self.taches.submit(self._charger_playlists, self.chargement_demande)
+                if self.sans_autorisation and maintenant >= self.prochaine_autorisation:
+                    self.prochaine_autorisation = maintenant + VERIFIER_AUTORISATION
+                    if spotify_web.empreinte() != self.sans_autorisation:
+                        self.sans_autorisation = None
+                        self._recharger_playlists()
                 # Wi-Fi coupé (veille) ou pas encore reconnecté : inutile de chercher Internet.
                 # Au réveil, on regarde dès que le Wi-Fi est revenu.
                 if maintenant >= self.prochaine_verification and self.wifi.connecte():
@@ -315,7 +327,7 @@ class Lecteur:
             # jamais une plus récente (elle a lu les dossiers avant).
             if ev[2] > self.chargement_recu:
                 self.chargement_recu = ev[2]
-                self.erreurs_playlists = ev[3]
+                self.erreurs_playlists, self.sans_autorisation = ev[3], ev[4]
                 self.dossiers = [p for p in ev[1] if p.get("source") == "local"]
                 self._playlists_chargees([p for p in ev[1] if p.get("source") != "local"])
         elif genre == "reseau":
@@ -334,6 +346,7 @@ class Lecteur:
 
     def _charger_playlists(self, numero=0):
         resultat, erreurs = [], {}
+        empreinte = spotify_web.empreinte()
         for i, uri in enumerate(self.autorisees, 1):
             try:
                 playlist = self.biblio.charger_playlist(uri)
@@ -345,11 +358,16 @@ class Lecteur:
                 print("Playlist non chargée :", uri, e, flush=True)
                 erreurs[uri] = raison_spotify(e)
                 self._noter_erreur(f"playlist n° {i} non chargée")
+        # Autorisation absente ou expirée : le lecteur continue avec ce qu'il a, et guette la nouvelle.
+        sans_autorisation = empreinte if RAISON_AUTORISATION in erreurs.values() else None
+        if sans_autorisation:
+            print("Pas d'autorisation de Spotify : lancer lecteur/spotify_web.py", flush=True)
+            self._noter_erreur("pas d'autorisation de Spotify")
         try:
             resultat += charger_locales(Path(self.cfg["dossier_musique"]))
         except Exception as e:
             print("Musique du lecteur non lue :", e, flush=True)
-        self.q.put(("playlists", resultat, numero, erreurs))
+        self.q.put(("playlists", resultat, numero, erreurs, sans_autorisation))
 
     def _recharger_playlists(self):
         """Les fichiers ont changé (nouvel épisode de podcast) : on relit les playlists."""
