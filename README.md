@@ -102,7 +102,7 @@ Avec un téléphone, sans ordinateur :
 
 Pour savoir quels titres ne lui plaisent plus, même si elle ne le dit pas avec « je n'aime
 pas ». Le lecteur ne retire jamais rien tout seul, et rien ne change sur son écran : les
-suggestions seront montrées aux parents dans le site.
+suggestions sont montrées aux parents dans le site.
 
 - Titre passé : elle change de titre elle-même (boutons du lecteur) après 3 à 30 s
   d'écoute. En dessous de 3 s, rien n'est compté. Ne comptent pas : la fin normale d'un
@@ -241,19 +241,24 @@ Réglages : fichier `reglages.json`, branche `main`, écrit par les parents, jam
 État : fichier `etat-lecteur.json` (le Pi) ou `etat-simulateur.json` (le Mac), sur la branche
 `etat`, qui n'a aucun lien avec `main`. On peut l'effacer sans risque : le lecteur la recrée.
 
-- Contenu : date, titre et playlist en cours, lecture ou pause, veille, volume, réglages appliqués
-  et refusés, version de `reglages.json` lue (`reglages.version`, son empreinte Git), playlists et
-  podcasts avec leur nom, leur nombre de titres et l'erreur s'ils ne se lisent pas (`contenu`),
-  100 derniers avis, 30 derniers signaux, suggestions, connexion Spotify (« non » seulement après
-  1 min sans connexion), versions du code et de Soloist, place libre, dernière erreur. 60 Ko au plus.
+- Contenu : date (l'heure de GitHub : celle du Pi peut être fausse), titre et playlist en cours,
+  lecture ou pause, veille, volume, réglages appliqués et refusés, version de `reglages.json` lue
+  (`reglages.version`, son empreinte Git), playlists et podcasts avec leur nom, leur nombre de
+  titres et l'erreur s'ils ne se lisent pas (`contenu`), 100 derniers avis, 30 derniers signaux,
+  suggestions, connexion Spotify (« non » seulement après 1 min sans connexion), versions du code et
+  de Soloist, place libre, dernière erreur. 60 Ko au plus.
 - Jamais : nom de réseau, mot de passe, clé, nom de compte, ni ce qui suit « ? » dans l'adresse
   d'un podcast (écrit `?…`, pour dire que l'adresse n'est pas entière).
 - Déposé seulement si quelque chose change (la date et la place libre seules ne comptent pas), au
-  plus toutes les 5 min. Deux exceptions :
+  plus toutes les 5 min. Trois exceptions :
   - une fois par nouvelle version de `reglages.json`, dès que les réglages sont en place, même si
     l'un d'eux est refusé. Il attend 15 s au plus les titres d'une nouvelle playlist. Les 5 min
     repartent de ce dépôt ;
-  - une fois au début de la veille : le Wi-Fi attend ce dépôt 8 s au plus.
+  - une fois au début de la veille : le Wi-Fi attend ce dépôt 8 s au plus ;
+  - après 30 min sans dépôt, même si rien n'a changé : le site sait ainsi que le lecteur est allumé
+    et connecté. Le temps se compte avec l'heure de GitHub, seulement si elle est sûre. Un lecteur
+    rallumé dans le même état donne donc vite de ses nouvelles. Durée : `RAPPEL`, dans
+    `lecteur/echange.py` (0 : jamais).
 - Rien pendant la veille ni pendant le mode configuration. Après une panne ou un refus de GitHub,
   les attentes passent avant tout dépôt.
 - Le lecteur vérifie avant chaque dépôt que le dépôt GitHub est privé. Sinon, il ne dépose rien.
@@ -281,8 +286,33 @@ Le dossier `docs/` est un site pour téléphone : GitHub Pages le sert tel quel.
 dépôt privé avec une clé GitHub, une par appareil, créée comme celle du lecteur, avec le compte à
 qui est le dépôt : GitHub refuse les clés « fine-grained » d'un compte seulement invité.
 
-- Onglet Contenu : ajouter, retirer, ranger et renommer les playlists et les podcasts. Onglet
-  Réglages : volumes, épisodes gardés, durées de veille.
+Cinq onglets. Le site s'ouvre sur Maintenant :
+
+- Maintenant : titre en cours ou en pause, playlist et volume, ou « En veille », et l'heure des
+  dernières nouvelles (jusqu'à 5 min de retard). Pas de commande à distance.
+- Écoute : titres à retirer peut-être, avec la raison et un bouton qui ouvre le titre dans Spotify
+  (c'est là-bas que le parent le retire), cœurs, visages tristes et 30 derniers signaux. Pas de
+  bouton pour un épisode de podcast ou un fichier du lecteur. Pas de temps d'écoute.
+- Contenu : ajouter, retirer, ranger et renommer les playlists et les podcasts, et remettre ce qui a
+  été retiré depuis 30 jours.
+- Réglages : volumes, épisodes gardés, durées de veille.
+- Santé : Spotify connecté ou non, place libre, dernière erreur, playlists et podcasts qui ne se
+  chargent pas, versions du lecteur et de Soloist. Une version de Soloist marche 90 jours : alerte
+  14 jours avant la fin. Un point sur l'onglet dit qu'il y a quelque chose à regarder.
+
+Comment il marche :
+
+- « Éteint ou sans Internet » : après 45 min sans nouvelles, hors veille. Un lecteur allumé et
+  connecté donne des nouvelles au moins toutes les 30 min. Les 15 min de plus laissent passer un envoi
+  raté et les essais suivants. Durée : `SILENCE`, dans `docs/etat.js`, à garder plus longue que
+  `RAPPEL`. Un téléphone sans Internet n'accuse pas le lecteur : le temps se compte jusqu'à la
+  dernière lecture réussie. Si la batterie se vide pendant la veille, le site reste sur « En veille ».
+- « Retirés récemment » : la liste vient de l'historique de `reglages.json`, que GitHub garde. Elle
+  est donc la même pour les deux parents, elle voit aussi un retrait fait à la main, et le format du
+  fichier ne change pas. Le droit Contents de la clé suffit. « Remettre » rend l'adresse et le nom
+  choisi, puis attend « Enregistrer ». Une adresse dont le lecteur a caché une partie n'a pas de
+  bouton.
+- Un champ absent, vide ou inconnu dans l'état ne bloque rien : le site montre ce qu'il a.
 - Rien ne change avant « Enregistrer ». Le site écrit seulement `reglages.json`, sur `main`, et
   seulement les réglages changés. Il garde ce qu'il ne connaît pas, et `attente_podcasts`, qu'il ne
   montre pas. Un travail pas enregistré reste sur l'appareil.
@@ -297,8 +327,16 @@ qui est le dépôt : GitHub refuse les clés « fine-grained » d'un compte seul
 - Les autres sites de la même adresse github.io peuvent lire cette mémoire : n'y mettre que des
   sites de confiance.
 - Podcasts proposés : une courte liste, dans `docs/podcasts.js`, facile à compléter.
-- Après un changement du site : augmenter le numéro `?v=` partout dans `docs/index.html`, pour que
-  les téléphones prennent les nouveaux fichiers.
+- Après un changement du site : augmenter le numéro `?v=` partout dans `docs/index.html` et dans
+  `docs/site.webmanifest`, pour que les téléphones prennent les nouveaux fichiers.
+
+Sur l'écran d'accueil, le site s'ouvre comme une app :
+
+- iPhone : ouvrir le site dans Safari, bouton Partager, « Sur l'écran d'accueil ». Ouvrir ensuite
+  l'app, et coller la clé dans l'app, pas dans Safari : leurs mémoires sont séparées, et Safari peut
+  effacer la sienne après 7 jours sans visite du site.
+- Android : menu du navigateur, « Installer l'application » ou « Ajouter à l'écran d'accueil ». Une
+  clé déjà enregistrée dans ce navigateur reste.
 
 Essayer à la main avec un faux dépôt : `node outils/essai_site.mjs --serveur`
 
@@ -334,8 +372,11 @@ dossier `/docs` > Save. L'adresse apparaît sur la même page, après 10 min au 
   sans secret). Première connexion : `python3 lecteur/spotify_web.py`
 - `installation/` : script d'installation sur le Pi, services et mode d'emploi.
 - `docs/` : le site des parents. `index.html` et `style.css` : la page. `site.js` : connexion, onglets,
-  enregistrement. `regles.js` : contrôle des réglages (les mêmes que `lecteur/reglages.py`), liens
-  collés, changements de deux parents. `github.js` : demandes à GitHub. `podcasts.js` : podcasts proposés.
+  enregistrement, Contenu et Réglages. `vues.js` : Maintenant, Écoute et Santé. `etat.js` : lecture
+  de l'état. `retires.js` : ce qui a été retiré, d'après l'historique. `regles.js` : contrôle des
+  réglages (les mêmes que `lecteur/reglages.py`), liens collés, changements de deux parents.
+  `github.js` : demandes à GitHub. `outils.js` : textes, dates et boutons. `podcasts.js` : podcasts
+  proposés. `site.webmanifest` et `icone-*.png` : l'app de l'écran d'accueil.
 - `outils/essai_3a.py` : essais de l'étape 3a.
 - `outils/essai_3g.py` : essais automatiques du volume, des boutons et des avis
   (étape 3g), sans Soloist, sans son et sans toucher au dossier `local/`.

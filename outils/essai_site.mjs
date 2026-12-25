@@ -1,10 +1,10 @@
-// Étape 3e, partie 2 : essais automatiques du site des parents (docs/).
+// Étape 3e, parties 2 et 3 : essais automatiques du site des parents (docs/).
 //
 // Un faux GitHub tourne sur 127.0.0.1 : aucun essai n'appelle le vrai. Le site est servi sans changement,
 // sauf l'adresse https://api.github.com, remplacée par celle du faux. Un Chrome caché ouvre les pages.
-// Les groupes tournent en même temps. À la fin, le lecteur (Python) contrôle tous les fichiers écrits.
+// Les groupes tournent en même temps, sauf un. À la fin, le lecteur (Python) contrôle tous les fichiers écrits.
 //
-// Usage : node outils/essai_site.mjs   (Node 22 ou plus récent, Google Chrome, environ 20 s)
+// Usage : node outils/essai_site.mjs   (Node 22 ou plus récent, Google Chrome, environ 30 s)
 // Options : --images dossier (captures d'écran), --seul groupe
 // --serveur : pas d'essai, seulement le site et le faux GitHub, pour essayer à la main avec la fausse clé affichée
 import { execFileSync, spawn } from "node:child_process";
@@ -30,8 +30,8 @@ const sha = texte => {
   return createHash("sha1").update(`blob ${o.length}\0`).update(o).digest("hex");
 };
 
-for (const f of ["podcasts.js", "regles.js"]) (0, eval)(readFileSync(join(SITE, f), "utf8"));
-const R = globalThis.Regles;
+for (const f of ["podcasts.js", "regles.js", "outils.js", "etat.js", "retires.js"]) (0, eval)(readFileSync(join(SITE, f), "utf8"));
+const R = globalThis.Regles, E = globalThis.Etat;
 
 // Résultats
 
@@ -48,26 +48,33 @@ class Groupe {
 
 // Faux GitHub, et serveur du site
 
-const TYPES = { html: "text/html; charset=utf-8", js: "text/javascript; charset=utf-8", css: "text/css; charset=utf-8", svg: "image/svg+xml" };
+const TYPES = { html: "text/html; charset=utf-8", js: "text/javascript; charset=utf-8", css: "text/css; charset=utf-8", svg: "image/svg+xml",
+  png: "image/png", webmanifest: "application/manifest+json" };
+const JOUR = 86400000;
 
 class FauxGitHub {
   constructor(reglages, etat, options = {}) {
-    Object.assign(this, { prive: true, cle: CLE, branches: { main: {} }, action: () => null, ecritures: [], ...options });
+    Object.assign(this, { prive: true, cle: CLE, branches: { main: {} }, action: () => null, ecritures: [], commits: [], ...options });
     if (reglages !== undefined) this.regler(reglages);
     if (etat) this.deposer(etat);
   }
-  regler(valeurs) {
-    this.branches.main["reglages.json"] = typeof valeurs === "string" ? valeurs : JSON.stringify(valeurs, null, 2) + "\n";
+  /** depuis : ce changement a eu lieu il y a tant de jours. */
+  regler(valeurs, depuis = 0) {
+    this.noter("main", "reglages.json", typeof valeurs === "string" ? valeurs : JSON.stringify(valeurs, null, 2) + "\n", depuis);
+  }
+  noter(branche, fichier, texte, depuis = 0) {
+    (this.branches[branche] ??= {})[fichier] = texte;
+    this.commits.unshift({ sha: sha(`${this.commits.length} ${fichier} ${texte}`), branche, fichier, texte, date: new Date(Date.now() - depuis * JOUR).toISOString().replace(/\.\d+/, "") });
   }
   get reglages() {
     return JSON.parse(this.branches.main["reglages.json"]);
   }
   /** L'état du lecteur, comme s'il avait lu et accepté le fichier en cours. */
-  deposer({ appareil = "simulateur", recu = true, appliques, refuses = [], version, date = new Date().toISOString(), veille = false, contenu = {}, ...plus } = {}) {
+  deposer({ appareil = "simulateur", recu = true, appliques, refuses = [], version, date = new Date().toISOString(), veille = false, contenu = {}, depuis = 0, ...plus } = {}) {
     const texte = this.branches.main["reglages.json"] ?? "{}";
     const lus = appliques || (recu ? { volume: 30, volume_max: 100, episodes_par_podcast: 20, veille_sans_musique: 30, veille_avec_musique: 120, podcasts: [], ...R.controler(JSON.parse(texte)).bons } : {});
-    (this.branches.etat ??= {})[`etat-${appareil}.json`] = JSON.stringify({ date, format: 1, appareil, veille,
-      reglages: { appliques: lus, refuses, version: version ?? sha(texte) }, contenu: { playlists: [], podcasts: [], ...contenu }, ...plus });
+    this.noter("etat", `etat-${appareil}.json`, JSON.stringify({ date, format: 1, appareil, veille,
+      reglages: { appliques: lus, refuses, version: version ?? sha(texte) }, contenu: { playlists: [], podcasts: [], ...contenu }, ...plus }), depuis);
   }
   async demarrer() {
     const api = createServer((q, r) => {
@@ -81,8 +88,8 @@ class FauxGitHub {
       if (nom === "favicon.ico") return r.writeHead(204).end();
       if (nom === "cadre.html") return r.writeHead(200, { "Content-Type": TYPES.html }).end('<iframe src="/index.html"></iframe>');
       try {
-        const corps = readFileSync(join(SITE, nom.replaceAll("..", "")), "utf8").replaceAll("https://api.github.com", this.api);
-        r.writeHead(200, { "Content-Type": TYPES[nom.split(".").pop()] }).end(corps);
+        const octets = readFileSync(join(SITE, nom.replaceAll("..", ""))), sorte = nom.split(".").pop();
+        r.writeHead(200, { "Content-Type": TYPES[sorte] }).end(sorte === "png" ? octets : octets.toString().replaceAll("https://api.github.com", this.api));
       } catch {
         r.writeHead(404).end();
       }
@@ -109,8 +116,15 @@ class FauxGitHub {
     if (!url.pathname.startsWith(base)) return rendre(404, {});
     const reste = decodeURIComponent(url.pathname.slice(base.length));
     if (!reste) return rendre(200, { full_name: DEPOT, private: this.prive });
-    const nom = reste.replace(/^\/contents\//, ""), donnees = corps ? JSON.parse(corps) : {};
-    const fichiers = this.branches[q.method === "PUT" ? donnees.branch : url.searchParams.get("ref")];
+    if (reste === "/commits") {
+      const x = Object.fromEntries(url.searchParams);
+      if (!this.branches[x.sha]) return rendre(404, {});
+      return rendre(200, this.commits.filter(c => c.branche === x.sha && c.fichier === x.path && (!x.since || new Date(c.date) >= new Date(x.since)) && (!x.until || new Date(c.date) <= new Date(x.until)))
+        .slice(0, Number(x.per_page ?? 30)).map(c => ({ sha: c.sha, commit: { message: "essai", committer: { date: c.date } } })));
+    }
+    const nom = reste.replace(/^\/contents\//, ""), donnees = corps ? JSON.parse(corps) : {}, ref = url.searchParams.get("ref");
+    const ancien = this.commits.find(c => c.sha === ref);
+    const fichiers = ancien ? { [ancien.fichier]: ancien.texte } : this.branches[q.method === "PUT" ? donnees.branch : ref];
     if (!fichiers) return rendre(404, {});
     if (!nom) return rendre(200, Object.keys(fichiers).map(name => ({ name })));
     const actuel = fichiers[nom];
@@ -119,7 +133,7 @@ class FauxGitHub {
     if (q.method !== "PUT") return rendre(404, {});
     if (actuel !== undefined && !donnees.sha) return rendre(422, {});
     if (actuel !== undefined && donnees.sha !== sha(actuel)) return rendre(409, {});
-    fichiers[nom] = Buffer.from(donnees.content, "base64").toString();
+    this.noter(donnees.branch, nom, Buffer.from(donnees.content, "base64").toString());
     this.ecritures.push(fichiers[nom]);
     ecrits.push(fichiers[nom]);
     if (action === "perdre la réponse") return q.socket.destroy();
@@ -191,7 +205,7 @@ const AIDES = `(() => {
 
 class Page {
   /** contexte : les pages du même contexte partagent leur mémoire (un appareil). */
-  static async ouvrir(faux, { contexte, chemin = "/", largeur = 390, sombre = false, connecte = true, memoire = {}, vitesse = 1 } = {}) {
+  static async ouvrir(faux, { contexte, chemin = "/", largeur = 390, sombre = false, connecte = true, memoire = {}, vitesse = 1, onglet = "Contenu" } = {}) {
     const p = new Page();
     p.faux = faux;
     p.contexte = contexte || (await chrome.envoyer("Target.createBrowserContext")).browserContextId;
@@ -208,13 +222,14 @@ class Page {
     await p.envoyer("Page.addScriptToEvaluateOnNewDocument", { source: AIDES });
     // Le temps passe plus vite pour les relectures de la page : 15 s deviennent 0,3 s avec vitesse = 50.
     if (vitesse > 1) await p.envoyer("Page.addScriptToEvaluateOnNewDocument", { source: `(() => { const vrai = Date.now.bind(Date), depart = vrai(), compter = setInterval;
-      Date.now = () => depart + (vrai() - depart) * ${vitesse}; globalThis.setInterval = (f, ms) => compter(f, ms / ${vitesse}); })()` });
+      globalThis.Date = class extends Date { constructor(...x) { super(...(x.length ? x : [Date.now()])); } static now() { return depart + (vrai() - depart) * ${vitesse}; } };
+      globalThis.setInterval = (f, ms) => compter(f, ms / ${vitesse}); })()` });
     if (Object.keys(garde).length) {
       await p.aller("/style.css");
       await p.js(`Object.entries(${JSON.stringify(garde)}).forEach(([k, v]) => localStorage.setItem(k, v))`);
     }
     await p.aller(chemin);
-    if (connecte && chemin === "/") await p.voir("Le lecteur");
+    if (connecte && chemin === "/" && onglet) await p.clic(onglet);
     return p;
   }
   envoyer(methode, params) {
@@ -234,8 +249,10 @@ class Page {
     await this.envoyer("Page.navigate", { url: this.faux.site + chemin });
     await jusqua(() => this.chargements > avant);
   }
-  async recharger() {
+  /** onglet : null si la page des onglets ne doit pas venir. */
+  async recharger(onglet = "Contenu") {
     await this.aller("/");
+    if (onglet) await this.clic(onglet);
   }
   async js(expression) {
     const r = await this.envoyer("Runtime.evaluate", { expression, awaitPromise: true, returnByValue: true });
@@ -303,14 +320,14 @@ const json = JSON.stringify;
 const GROUPES = {
   async fichiers(g) {
     const noms = readdirSync(SITE), textes = Object.fromEntries(noms.map(n => [n, readFileSync(join(SITE, n), "utf8")]));
-    const versions = new Set([...textes["index.html"].matchAll(/\?v=([\w.]+)/g)].map(m => m[1])), html = textes["index.html"];
-    g.verifier("Même numéro de version pour tous les fichiers de la page", versions.size === 1 && !/(?:src|href)="(?!https:)[^"?]+"/.test(html), [...versions].join());
+    const versions = new Set([...(textes["index.html"] + textes["site.webmanifest"]).matchAll(/\?v=([\w.]+)/g)].map(m => m[1])), html = textes["index.html"];
+    g.verifier("Même numéro de version pour tous les fichiers de la page", versions.size === 1 && !/(?:src|href)"?[=:] ?"(?!https:)[^"?]+"/.test(html + textes["site.webmanifest"]), [...versions].join());
     g.verifier("Aucun script ni style en ligne dans la page", !/<script(?![^>]*\bsrc=)|<style|\sstyle=|\son\w+=/i.test(html));
     g.verifier("La politique de sécurité permet seulement le site et api.github.com",
-      /default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src https:\/\/api\.github\.com; base-uri 'none'; form-action 'none'; require-trusted-types-for 'script'/.test(html) && /noindex, nofollow/.test(html));
+      /default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src https:\/\/api\.github\.com; manifest-src 'self'; base-uri 'none'; form-action 'none'; require-trusted-types-for 'script'/.test(html) && /noindex, nofollow/.test(html));
     const code = Object.values(textes).join("\n");
     g.verifier("Jamais de HTML écrit depuis le code", !/innerHTML|outerHTML|insertAdjacentHTML|document\.write|\beval\(|new Function|srcdoc/.test(code));
-    const ailleurs = [...new Set([...code.matchAll(/https?:\/\/([a-z0-9.-]+\.[a-z]+)/gi)].map(m => m[1]))].filter(x => !["api.github.com", "radiofrance-podcast.net", "www.w3.org"].includes(x));
+    const ailleurs = [...new Set([...code.matchAll(/https?:\/\/([a-z0-9.-]+\.[a-z]+)/gi)].map(m => m[1]))].filter(x => !["api.github.com", "open.spotify.com", "radiofrance-podcast.net", "www.w3.org"].includes(x));
     g.verifier("Aucune adresse d'un autre site", !ailleurs.length, ailleurs.join());
     const depots = [...code.matchAll(/(?:repos|github\.com)\/([\w.-]+\/[\w.-]+)|["'`]([\w-]+\/[\w.-]+)["'`]|\b(lecteur-musique-\w+)/g)]
       .map(m => m[1] || m[2] || m[3]).filter(x => x !== "compte/nom-du-depot" && !/^(application|text|image)\//.test(x));
@@ -412,7 +429,7 @@ const GROUPES = {
     g.verifier("Dépôt renommé : la redirection n'est pas suivie", !demandes.slice(n).some(d => d.chemin.includes("ailleurs")));
     faux.action = () => null;
     p.erreurs = p.erreurs.filter(e => !/network Failed to load resource/.test(e));
-    await essayer(`https://github.com/${DEPOT}/tree/main`, CLE, "Chansons");
+    await essayer(`https://github.com/${DEPOT}/tree/main`, CLE, "Dernières nouvelles");
     g.verifier("Bonne clé, avec l'adresse copiée du navigateur : la page s'ouvre", true);
     await p.recharger();
     await p.voir("Chansons");
@@ -435,13 +452,277 @@ const GROUPES = {
     await p.voir("Connexion");
     const reste = await p.js("JSON.stringify(Object.fromEntries(Object.entries(localStorage)))");
     g.verifier("« Oublier la clé » efface tout ce qui est à nous, et rien de l'autre site", reste === json({ carnet_theme: "dark", "autre.cle": "secret d'un autre site" }) || (JSON.parse(reste).carnet_theme === "dark" && Object.keys(JSON.parse(reste)).length === 2), reste);
-    await p.recharger();
+    await p.recharger(null);
     g.verifier("Après rechargement, la clé est de nouveau demandée", await p.voir("Connexion"));
     p.erreurs = p.erreurs.filter(e => !/network Failed to load resource/.test(e));
     const c = await Page.ouvrir(faux, { chemin: "/cadre.html", connecte: true });
     await attendre(300);
     g.verifier("Dans la page d'un autre site, le site ne démarre pas", (await c.js('frames[0].document.getElementById("page").innerText.trim()')) === "");
     return [p, c];
+  },
+
+  /** Les fonctions qui lisent l'état et l'historique, sans page. */
+  async lecture(g) {
+    const maintenant = new Date(2026, 11, 25, 15, 0), il_y_a = min => new Date(maintenant - min * 60000).toISOString();
+    const etat = (min, plus = {}) => ({ date: il_y_a(min), veille: false, lecture: { titre: "local:a", nom: "Un titre", playlist: "Une playlist", etat: "lecture" }, reglages: { appliques: {} }, ...plus });
+    const silences = [["44 min", etat(44), "lecture"], ["45 min juste", etat(45), "lecture"], ["45 min et 1 s", etat(45 + 1 / 60), "silence"], ["46 min, rien en cours", etat(46, { lecture: null }), "silence"],
+      ["44 min, rien en cours", etat(44, { lecture: null }), "arret"], ["en veille depuis 1 h", etat(60, { veille: true }), "veille"], ["en veille depuis 3 jours", etat(4320, { veille: true }), "veille"],
+      ["longues durées de veille : sans effet", etat(46, { reglages: { appliques: { veille_sans_musique: 720, veille_avec_musique: 720 } } }), "silence"],
+      ["heure du lecteur en avance", etat(-600), "lecture"], ["sans date", { ...etat(0), date: undefined }, "lecture"], ["date illisible", { ...etat(0), date: "hier" }, "lecture"]];
+    const rates = silences.filter(([, e, attendu]) => E.situation(e, maintenant) !== attendu);
+    g.verifier(`« Éteint ou sans Internet » : ${silences.length} cas, après 45 min sans nouvelles, jamais en veille`, !rates.length, json(rates.map(x => [x[0], E.situation(x[1], maintenant)])));
+    g.verifier("Le silence se compte jusqu'à la dernière lecture du site : un téléphone sans Internet n'accuse pas le lecteur", E.situation(etat(600), new Date(maintenant - 590 * 60000)) === "lecture" && E.situation(etat(600), null) === "lecture");
+    const id = "0123456789ABCDEFabcdef", faux = [`spotify:playlist:${id}`, `spotify:track:${id}x`, `spotify:track:${id.slice(1)}`, `spotify:track:${id}\n`, ` spotify:track:${id}`, `spotify:track:${id}/../x`, `x spotify:track:${id}`,
+      "spotify:track:../../evil.test", "javascript:alert(1)", "https://exemple.test/", "spotify:local:A:B:C:120", "local:Histoires/a.mp3", "", null, undefined, 3, {}, [`spotify:track:${id}`]];
+    g.verifier(`Adresse vers Spotify : un titre ou un épisode valide seulement, ${faux.length} autres textes refusés`, E.adresseSpotify(`spotify:track:${id}`) === `https://open.spotify.com/track/${id}`
+      && E.adresseSpotify(`spotify:episode:${id}`) === `https://open.spotify.com/episode/${id}` && faux.every(x => E.adresseSpotify(x) === null));
+    const fin = (soloist, a, m, j) => E.finSoloist({ versions: { soloist } }, new Date(a, m - 1, j, 23, 50)), v = "soloist 2.1.1.7 build 1798005672 (20261223)";
+    const f = fin(v, 2026, 12, 25);
+    const reste = [[2027, 3, 8, 15, false], [2027, 3, 9, 14, true], [2027, 3, 23, 0, true], [2027, 3, 24, -1, true]].filter(([a, m, j, r, presse]) => fin(v, a, m, j).reste !== r || E.soloistPresse(fin(v, a, m, j)) !== presse);
+    g.verifier("Soloist du 23/12/2026 : fini 90 jours après, le 23/03/2027. Alerte à partir du 09/03/2027, 14 jours avant", f.fin.toLocaleDateString("fr-FR") === "23/03/2027" && !E.soloistPresse(f) && !reste.length, json(reste));
+    g.verifier("Version de Soloist vide, sans date ou avec une date impossible : pas d'alerte", [undefined, null, "", "soloist 2.1", "x (20261332)", "x (20260231)", 3].every(x => fin(x, 2030, 1, 1) === null && !E.alertes({ versions: { soloist: x } }, new Date(2030, 0, 1)).length));
+    const vides = [{}, { lecture: 3, volume: "x", spotify: "x", avis: "x", signaux: {}, suggestions: null, versions: 4, derniere_erreur: "x", contenu: 3, reglages: [] }, { avis: [null, 3, {}], signaux: [null, {}], suggestions: [{}, "x"], contenu: { playlists: [null, { erreur: 3 }, { erreur: "x" }] } }];
+    let erreur = "";
+    try {
+      for (const x of vides) for (const nom of ["titreEnCours", "volume", "suggestions", "signaux", "spotifyConnecte", "enPanne", "alertes", "finSoloist", "situation"]) E[nom](x, maintenant);
+    } catch (e) {
+      erreur = e.stack;
+    }
+    g.verifier("Champs absents, vides ou inconnus : aucune erreur", !erreur, erreur);
+
+    // Retirés récemment
+    const { calculer, listes } = globalThis.Retires, jour = n => new Date(2026, 11, n);
+    const versions = (...l) => l.map(([n, contenu]) => ({ date: jour(n), listes: listes(typeof contenu === "string" ? contenu : json(contenu)) }));
+    const montrer = l => l.map(x => `${x.cle[0] + x.cle[1]} ${x.adresse.at(-1) === "l" ? x.adresse.split("/").pop().split(".")[0] : x.adresse.at(-1)}${x.nom && " " + x.nom} ${x.date.getDate()}`).join(", ");
+    const [A, B, C] = [P1, P2, P3], cas = [
+      ["une playlist retirée", versions([1, { playlists: [A, B] }], [5, { playlists: [A] }]), "pl B 5"],
+      ["retirée puis remise", versions([1, { playlists: [A, B] }], [5, { playlists: [A] }], [6, { playlists: [B, A] }]), ""],
+      ["retirée, remise, retirée : la dernière date, le dernier nom", versions([1, { playlists: [A, B] }], [5, { playlists: [A] }], [6, { playlists: [A, { adresse: B, nom: "Calme" }] }], [9, { playlists: [A] }]), "pl B Calme 9"],
+      ["fichier abîmé, liste absente ou refusée au milieu : ignorés", versions([1, { playlists: [A, B, C] }], [2, "{"], [3, { volume: 3 }], [4, { playlists: [] }], [5, { playlists: ["x"] }], [6, { playlists: [A, C] }]), "pl B 6"],
+      ["ordre ou nom changé : rien", versions([1, { playlists: [A, B] }], [2, { playlists: [{ adresse: B, nom: "x" }, A] }]), ""],
+      ["podcast passé de http à https : rien ; deux podcasts retirés, le plus récent d'abord", versions([1, { podcasts: [F1, F2, "https://exemple.test/trois.xml"] }], [2, { podcasts: [{ flux: F1, nom: "Un" }, F2] }], [3, { podcasts: [F2] }]), "po un Un 3, po trois 2"],
+      ["première liste du fichier : comparée à celle du lecteur", versions([4, { playlists: [A] }]), "pl C 4, pl B 4", { playlists: [C, B, A].map(adresse => ({ adresse, nom: "" })) }],
+    ];
+    const ecarts = cas.filter(([, vs, attendu, depart]) => montrer(calculer(vs, depart)) !== attendu).map(([nom, vs, , depart]) => [nom, montrer(calculer(vs, depart))]);
+    g.verifier(`Playlists et podcasts retirés, d'après l'historique : ${cas.length} cas`, !ecarts.length, json(ecarts));
+  },
+
+  async maintenant(g) {
+    const pirate = '<img src=x onerror="window.pirate=1">', titre = { titre: "local:Histoires/a.mp3", nom: "Le petit ours", playlist: "Histoires", etat: "lecture", source: "local" };
+    const faux = await new FauxGitHub(DEPARTS, { contenu: CONTENU, lecture: titre, volume: 40, spotify: { soloist: true, connecte: true } }).demarrer();
+    const p = await Page.ouvrir(faux, { onglet: null, largeur: 360 }), vus = [];
+    await p.voir("Le petit ours");
+    g.verifier("Le site s'ouvre sur « Maintenant »", await p.js('document.querySelector("nav [aria-current]").textContent') === "Maintenant" && json(await p.js('[...document.querySelectorAll("nav button")].map(x => x.textContent)')) === json(["Maintenant", "Écoute", "Contenu", "Réglages", "Santé"]));
+    g.verifier("Titre en cours, playlist, volume et heure des dernières nouvelles", await p.pastille("Maintenant") === "En lecture" && await p.contient("Le petit ours Histoires Volume : 40 % Dernières nouvelles : aujourd'hui à") && !await p.contient("Santé :"));
+    await p.image("maintenant");
+    const heure = min => new Date(Date.now() - min * 60000).toISOString();
+    for (const [plus, pastille, dedans, dehors] of [
+      [{ lecture: { ...titre, etat: "pause" }, date: heure(40) }, "En pause", "Le petit ours", "Éteint"],
+      [{ lecture: null }, "Rien en cours", "Allumé, sans musique.", "Le petit ours"],
+      [{ veille: true, date: heure(3000) }, "En veille", "Il n'envoie rien pendant la veille", "Volume"],
+      [{ date: heure(50) }, "Éteint ou sans Internet", "Dernier titre connu Le petit ours", "Volume"],
+      [{ lecture: { ...titre, nom: pirate, etat: "danse" }, volume: 999 }, null, pirate, "Volume"],
+      [{ lecture: { ...titre, nom: null }, volume: undefined }, "En lecture", "Histoires", "Volume"],
+      [{ spotify: { soloist: false, connecte: false } }, "En lecture", "À regarder dans l'onglet Santé : Spotify n'est pas connecté.", "xx"],
+    ]) {
+      faux.deposer({ contenu: CONTENU, lecture: titre, volume: 40, ...plus });
+      await p.relire();
+      const bon = await jusqua(async () => await p.pastille("Maintenant") === pastille && await p.contient(dedans), 3000) && !await p.contient(dehors);
+      vus.push([pastille, bon]);
+      if (pastille === "En veille" || pastille?.startsWith("Éteint")) await p.image("maintenant-" + (plus.veille ? "veille" : "eteint"));
+    }
+    g.verifier("Pause, rien en cours, veille, éteint, mot inconnu, champs absents, alerte : chaque cas a son texte", vus.every(x => x[1]) && !await p.js("window.pirate || document.querySelectorAll('img').length"), json(vus));
+    g.verifier("Alerte : un point sur l'onglet Santé, dit aussi aux lecteurs d'écran", await p.js('A.bouton("Santé, à regarder")?.classList.contains("alerte")'));
+    faux.branches.etat = {};
+    await p.relire();
+    g.verifier("Aucun état : « Le lecteur n'a encore rien envoyé », dans les trois onglets", await p.voir("Le lecteur n'a encore rien envoyé") && (await p.clic("Écoute"), await p.voir("Le lecteur n'a encore rien envoyé")) && (await p.clic("Santé"), await p.voir("Le lecteur n'a encore rien envoyé")));
+
+    // Le temps passe, sans rien de nouveau dans le dépôt
+    const lent = await new FauxGitHub(DEPARTS, { contenu: CONTENU, lecture: titre, date: heure(0) }).demarrer();
+    const q = await Page.ouvrir(lent, { onglet: null, vitesse: 600 });
+    await q.voir("Le petit ours");
+    const avant = await q.pastille("Maintenant"), change = await jusqua(async () => await q.pastille("Maintenant") === "Éteint ou sans Internet", 8000);
+    lent.action = () => "couper";
+    lent.deposer({ contenu: CONTENU, lecture: titre });
+    await q.voir("GitHub ne répond pas");
+    g.verifier("Page laissée ouverte : elle passe seule à « Éteint ou sans Internet » après le délai", avant === "En lecture" && change);
+    const seul = await new FauxGitHub(DEPARTS, { contenu: CONTENU, lecture: titre, date: heure(0) }).demarrer();
+    const r = await Page.ouvrir(seul, { onglet: null, vitesse: 600 });
+    await r.voir("Le petit ours");
+    seul.action = () => "couper";
+    await r.voir("GitHub ne répond pas");
+    await attendre(6000);
+    g.verifier("Téléphone sans Internet pendant 1 h : le lecteur n'est pas dit éteint", await r.pastille("Maintenant") === "En lecture", await r.pastille("Maintenant"));
+    for (const x of [q, r]) x.erreurs = x.erreurs.filter(e => !/network Failed to load resource|CORS/.test(e));
+    return [p, q, r];
+  },
+
+  async ecoute(g) {
+    const t = n => "spotify:track:" + String(n).padStart(22, "0"), pirate = "<b onclick=x>Pirate</b>";
+    const etat = { contenu: CONTENU,
+      suggestions: [{ titre: t(1), nom: "Titre du matin", playlist: "Chansons", raison: "je n'aime pas", jours: ["2026-12-20"] },
+        { titre: t(2), nom: pirate, playlist: "Calme", raison: "passé 3 fois", jours: ["2026-12-20", "2026-12-22"] },
+        { titre: "local:Histoires/ours.mp3", nom: "L'ours", playlist: "Histoires", raison: "passé 3 fois", jours: ["2026-12-20", "2026-12-21", "2026-12-22"] },
+        { titre: "spotify:track:court", nom: "Adresse fausse", raison: "raison inconnue" }],
+      avis: [...Array.from({ length: 7 }, (_, i) => ({ titre: t(10 + i), avis: "aime", nom: `Cœur ${i + 1}`, moment: "2026-12-20T18:05:00", playlist: i ? "Chansons" : null })), { titre: t(1), avis: "naime_pas", nom: "Titre du matin", moment: "2026-12-21T09:00:00", playlist: "Chansons" }],
+      signaux: [{ moment: "2026-12-22T08:01:00", signal: "passe", titre: t(2), nom: "Un", playlist: "Calme", entendu_s: 12.4 }, { moment: "2026-12-22T08:00:00", signal: "complete", titre: t(3), nom: "Deux", playlist: "Calme" },
+        { moment: "2026-12-21T08:00:00", signal: "reecoute", titre: t(3), nom: "Trois" }, { signal: "nouveau_mot", nom: "Quatre" }, {}, ...Array.from({ length: 25 }, (_, i) => ({ moment: "2026-12-20T08:00:00", signal: "complete", nom: `S${i}` }))] };
+    const faux = await new FauxGitHub(DEPARTS, etat).demarrer(), p = await Page.ouvrir(faux, { onglet: "Écoute", largeur: 360 });
+    const liste = titre => p.js(`[...[...document.querySelectorAll("section.carte")].find(x => x.querySelector("h2").textContent.startsWith(${json(titre)})).querySelectorAll(".liste > li")].map(x => x.innerText.replace(/\\s+/g, " ").trim())`);
+    const retirer = await liste("À retirer");
+    g.verifier("Titres à retirer peut-être : nom, playlist, raison et jours ; un nom avec du HTML reste du texte", retirer.length === 4 && retirer[0] === "Titre du matin Chansons Raison : je n'aime pas Ouvrir dans Spotify"
+      && retirer[1] === pirate + " Calme Raison : passé 3 fois, le 20/12/2026 et le 22/12/2026 Ouvrir dans Spotify", json(retirer));
+    const liens = await p.js('[...document.querySelectorAll("#page a")].map(a => [a.getAttribute("href"), a.target, a.rel])');
+    g.verifier("Bouton « Ouvrir dans Spotify » : l'adresse exacte du titre, dans une nouvelle page. Aucun pour un fichier du lecteur ou une adresse fausse",
+      json(liens) === json([1, 2].map(n => ["https://open.spotify.com/track/" + String(n).padStart(22, "0"), "_blank", "noopener noreferrer"])) && retirer[2].endsWith("passé 3 fois, le 20/12/2026, le 21/12/2026 et le 22/12/2026 Épisode de podcast ou fichier du lecteur : il n'est pas dans Spotify.") && retirer[3].endsWith("Pas de lien vers Spotify pour ce titre."), json(liens));
+    await p.image("ecoute");
+    const court = (await liste("Ses cœurs")).length;
+    await p.clic("Tout montrer (7)");
+    const coeurs = await liste("Ses cœurs"), tristes = await liste("Ses visages tristes");
+    faux.deposer({ ...etat, volume: 12 });
+    await p.relire();
+    await attendre(300);
+    g.verifier("Cœurs et visages tristes : 5 d'abord, puis tout, et la liste reste ouverte à la relecture", court === 5 && coeurs.length === 7 && (await liste("Ses cœurs")).length === 7 && coeurs[0] === "Cœur 1 Plus dans ses playlists Le 20/12/2026 à 18:05" && json(tristes) === json(["Titre du matin Chansons Le 21/12/2026 à 09:00"]), json([coeurs[0], tristes]));
+    await p.clic("Tout montrer (30)");
+    const signaux = await liste("Ses derniers signaux");
+    g.verifier("30 derniers signaux, avec des mots simples ; un signal inconnu ou vide ne gêne pas. Pas de temps d'écoute", signaux.length === 30 && signaux[0] === "Un Passé, Calme Le 22/12/2026 à 08:01" && signaux[1].includes("Écouté en entier") && signaux[2] === "Trois Réécouté Le 21/12/2026 à 08:00"
+      && signaux[3] === "Quatre nouveau_mot" && signaux[4] === "Titre sans nom Signal inconnu" && !/12[.,]4|minute|seconde/.test(await p.js("document.getElementById('page').innerText")), json(signaux.slice(0, 5)));
+    faux.deposer({ contenu: CONTENU, suggestions: [], avis: "x", signaux: null });
+    await p.relire();
+    g.verifier("Rien encore, ou listes illisibles : dit simplement", await p.voir("Rien à retirer pour le moment.") && await p.contient("Pas encore de cœur. ") && await p.contient("Pas encore de visage triste.") && await p.contient("Pas encore de signal."));
+    return [p];
+  },
+
+  async sante(g) {
+    const version = jours => {
+      const d = new Date(Date.now() - jours * JOUR);
+      return `soloist 2.1.1.7 build 1 (${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, "0")}${String(d.getDate()).padStart(2, "0")})`;
+    };
+    const etat = (plus = {}) => ({ contenu: CONTENU, spotify: { soloist: true, connecte: true }, place_libre_go: 12.3, versions: { lecteur: "1a2b3c4 2026-12-23", soloist: version(10) }, derniere_erreur: null, ...plus });
+    const faux = await new FauxGitHub(DEPARTS, etat()).demarrer(), p = await Page.ouvrir(faux, { onglet: "Santé", largeur: 360 });
+    const rangs = () => p.js('Object.fromEntries([...document.querySelectorAll("dl > div")].map(x => [x.firstChild.textContent, x.lastChild.textContent.replaceAll("\\u00a0", " ")]))');
+    const bien = await rangs(), jour = n => new Date(Date.now() + n * JOUR).toLocaleDateString("fr-FR");
+    g.verifier("Tout va bien : Spotify, place, erreur et versions, sans alerte", json(bien) === json({ "Spotify": "Connecté", "Place libre": "12,3 Go", "Dernière erreur": "Aucune", "Version du lecteur": "1a2b3c4, du 23/12/2026", "Version de Soloist": `2.1.1.7, du ${jour(-10)}. Elle finit le ${jour(80)}.` })
+      && await p.contient("Aucun problème connu.") && !await p.js('document.querySelector("nav .alerte, .avis")'), json(bien));
+    await p.image("sante");
+    const suivant = async (plus, attendu) => {
+      faux.deposer(etat(plus));
+      await p.relire();
+      await p.voir(attendu);
+      return rangs();
+    };
+    const bientot = await suivant({ versions: { lecteur: "1a2b3c4", soloist: version(76) } }, `La version de Soloist finit le ${jour(14)}. Après, Spotify ne marchera plus`);
+    const point = await p.js('Boolean(document.querySelector("nav .alerte"))');
+    await p.image("sante-soloist");
+    await suivant({ versions: { soloist: version(75) } }, `Elle finit le ${jour(15)}`);
+    const pas = !await p.js('document.querySelector("nav .alerte, .avis")');
+    await suivant({ versions: { soloist: version(90) } }, "La version de Soloist finit aujourd'hui");
+    await suivant({ versions: { soloist: version(91) } }, `La version de Soloist est finie depuis le ${jour(-1)} : Spotify ne marche plus`);
+    g.verifier("Soloist : alerte à 14 jours, pas à 15, le dernier jour et après la fin", point && pas && bientot["Version du lecteur"] === "1a2b3c4");
+    const mac = await suivant({ versions: { lecteur: "1a2b3c4", soloist: null }, place_libre_go: 1000 }, "1 000 Go");
+    g.verifier("Sur le Mac, version de Soloist vide : « Pas connue », sans alerte", mac["Version de Soloist"] === "Pas connue" && !await p.js('document.querySelector("nav .alerte, .avis")'));
+    const mal = await suivant({ spotify: { soloist: false, connecte: false }, derniere_erreur: { texte: "playlist n° 2 non chargée", depuis: "2026-12-20T08:05" }, contenu: {
+      playlists: [CONTENU.playlists[0], { adresse: P2, nom: "Calme", titres: 12, erreur: "Spotify refuse cette playlist" }, { adresse: P3, nom: null, titres: null, erreur: "<i>x</i>" }],
+      podcasts: [{ flux: F1, nom: "Histoires", episodes: 3, erreur: "le site du podcast ne répond pas" }] } }, "Soloist ne répond pas");
+    const pannes = await p.js('[...document.querySelectorAll("#page .liste > li")].map(x => x.innerText.replace(/\\s+/g, " ").trim())');
+    g.verifier("Spotify pas connecté, dernière erreur avec sa date, playlists et podcasts qui ne se chargent pas, avec la raison", mal["Spotify"] === "Pas connecté : Soloist ne répond pas" && mal["Dernière erreur"] === "Playlist n° 2 non chargée, le 20/12/2026 à 08:05"
+      && json(pannes) === json(["Calme Spotify refuse cette playlist", "Playlist Spotify (...CCCC) <i>x</i>", "Histoires Le site du podcast ne répond pas"]), json([mal, pannes]));
+    await p.image("sante-problemes");
+    faux.deposer({ spotify: 3, versions: "x", place_libre_go: "x", derniere_erreur: 3, date: new Date(Date.now() - 5 * JOUR).toISOString() });
+    await p.relire();
+    await p.voir("Le lecteur est éteint ou sans Internet. Ces informations datent d'avant");
+    g.verifier("Champs illisibles, et lecteur éteint : la page le dit, sans erreur", json(Object.values(await rangs())) === json(["Pas encore connu", "Pas connue", "Aucune", "Pas connue", "Pas connue"]), json(await rangs()));
+    g.verifier("Rien sur la batterie : le lecteur ne la connaît pas", !/batterie/i.test(await p.js("A.texte()")));
+    return [p];
+  },
+
+  async retires(g) {
+    const liste = p => p.js('[...document.querySelectorAll("#retires .liste > li")].map(x => x.innerText.replace(/\\s+/g, " ").trim())');
+    const attendue = (p, n) => jusqua(async () => (await liste(p)).length === n && !await p.js('document.getElementById("retires").innerText.includes("Lecture...")'));
+    const jour = n => new Date(Date.now() - n * JOUR).toLocaleDateString("fr-FR"), P5 = "spotify:playlist:" + "E".repeat(22);
+    const contenu = { playlists: [P1, P2, P3, P4, P5].map((adresse, i) => ({ adresse, nom: ["Chansons", "Calme", "Voyage", "Trop ancienne", "Matin"][i], titres: 3, erreur: null })), podcasts: [{ flux: F1, nom: "Histoires", episodes: 20, erreur: null }] };
+    const faux = await new FauxGitHub().demarrer();
+    faux.regler({ playlists: [P1, P2, P3, P4, { adresse: P5, nom: "Le matin", image: "x.png" }], podcasts: [{ flux: F1, nom: "Mes histoires" }, F2] }, 50);
+    faux.regler({ playlists: [P1, P2, P3, { adresse: P5, nom: "Le matin", image: "x.png" }], podcasts: [{ flux: F1, nom: "Mes histoires" }, F2] }, 40);   // trop ancien
+    faux.deposer({ contenu, depuis: 35 });
+    faux.regler({ playlists: [P1, P2, P3], podcasts: [{ flux: F1, nom: "Mes histoires" }, F2] }, 29);
+    faux.regler("{ fichier abîmé", 21);
+    faux.deposer({ contenu, appliques: {}, depuis: 11 });
+    faux.regler({ playlists: [P1, P2], podcasts: [F2], volume: 20 }, 10);
+    faux.regler({ playlists: [P1], podcasts: [F2], volume: 20 }, 2);
+    faux.deposer({ contenu: { playlists: [contenu.playlists[0]] } });
+    const [p, autre] = await Promise.all([Page.ouvrir(faux, { largeur: 360 }), Page.ouvrir(faux)]);
+    await attendue(p, 4);
+    const vus = await liste(p);
+    g.verifier("Retirés depuis moins de 30 jours, avec le nom choisi ou celui que le lecteur affichait ; le plus récent d'abord", json([...vus].sort()) === json([`Calme Playlist, retirée le ${jour(2)} Remettre`, `Voyage Playlist, retirée le ${jour(10)} Remettre`,
+      `Mes histoires Podcast, retiré le ${jour(10)} Remettre`, `Le matin Playlist, retirée le ${jour(29)} Remettre`].sort()) && vus[0].startsWith("Calme") && vus[3].startsWith("Le matin"), json(vus));
+    await attendue(autre, 4);
+    g.verifier("La même liste sur le téléphone de l'autre parent", json(await liste(autre)) === json(vus) && !(await p.js("Object.keys(localStorage).join()")).includes("retir"));
+    await p.image("retires");
+    await p.clic("Remettre « Le matin »");
+    await p.clic("Remettre « Mes histoires »");
+    await p.clic("Remettre « Calme »");
+    await p.voir("2 réglages changés");
+    g.verifier("« Remettre » : de retour dans la liste, avec son nom, mais rien n'est écrit avant « Enregistrer »", (await liste(p)).length === 1 && json(await p.liste("Playlists")) === json(["Chansons | 3 titres", "Le matin | Pas encore enregistrée", "Calme | Pas encore enregistrée"]) && !faux.ecritures.length, json(await p.liste("Playlists")));
+    await p.enregistrer();
+    g.verifier("Enregistré : l'adresse, le nom et les mots inconnus du fichier sont revenus, le reste ne change pas", json(faux.reglages) === json({ playlists: [P1, { adresse: P5, nom: "Le matin", image: "x.png" }, P2], podcasts: [F2, { flux: F1, nom: "Mes histoires" }], volume: 20 }), json(faux.reglages));
+    await autre.relire();
+    g.verifier("L'autre parent voit la liste changer aussi", await attendue(autre, 1) && (await liste(autre))[0].startsWith("Voyage"), json(await liste(autre)));
+    await p.clic("Renommer ou retirer « Calme »");
+    await p.clic("Retirer...");
+    await p.voir("« Retirés récemment » permet de la remettre pendant 30 jours");
+    await p.clic("Retirer");
+    await jusqua(async () => (await liste(p)).length === 2);
+    const pasEncore = (await liste(p))[0];
+    await p.enregistrer();
+    await attendue(p, 2);
+    g.verifier("Retirée à l'instant : visible tout de suite, avec sa date une fois enregistrée", pasEncore === "Calme Playlist, pas encore enregistrée Remettre" && (await liste(p))[0] === `Calme Playlist, retirée le ${jour(0)} Remettre`, json([pasEncore, await liste(p)]));
+    // Chaque version est lue une seule fois
+    const n = demandes.length;
+    await p.clic("Santé");
+    await p.clic("Contenu");
+    await attendre(300);
+    const lus = demandes.filter(d => d.api === faux.api && /contents\/reglages\.json\?ref=[0-9a-f]{40}/.test(d.chemin)).map(d => d.chemin);
+    g.verifier("Chaque ancienne version est lue une fois par téléphone, et revenir sur l'onglet ne relit rien", !demandes.slice(n).some(d => d.api === faux.api && d.chemin.includes("/commits")) && lus.every(x => lus.filter(y => y === x).length <= 2), json(lus.length));
+
+    // Fichier créé par le site : la première liste a retiré un podcast réglé seulement dans le lecteur
+    const neuf = await new FauxGitHub().demarrer();
+    neuf.regler({ volume: 20 }, 9);
+    neuf.deposer({ appliques: { playlists: [P1], podcasts: [F1, F2, "https://exemple.test/prive.xml?…"] }, contenu, depuis: 8 });
+    neuf.regler({ volume: 20, podcasts: [F2] }, 5);
+    neuf.deposer({ contenu: {} });
+    const q = await Page.ouvrir(neuf);
+    await attendue(q, 2);
+    const debut = await liste(q);
+    g.verifier("Première liste écrite : ce qu'elle a retiré des réglages du lecteur est montré aussi ; une adresse avec un code caché n'a pas de bouton", debut.some(x => x === `Histoires Podcast, retiré le ${jour(5)} Remettre`)
+      && debut.some(x => x.includes("Son adresse contient un code personnel") && !x.endsWith("Remettre")), json(debut));
+
+    // Panne pendant la lecture de l'historique
+    const casse = await new FauxGitHub(DEPARTS, { contenu: CONTENU }).demarrer();
+    casse.action = (m, u) => u.includes("/commits") ? "couper" : null;
+    const r = await Page.ouvrir(casse);
+    await r.voir("Liste pas lue. GitHub ne répond pas");
+    const marche = (await r.liste("Playlists")).length === 2;
+    casse.action = () => null;
+    await r.clic("Recommencer");
+    g.verifier("Historique pas lu : le reste de la page marche, et « Recommencer » suffit", marche && await r.voir("Rien n'a été retiré."));
+    r.erreurs = r.erreurs.filter(e => !/network Failed to load resource|CORS/.test(e));
+    return [p, autre, q, r];
+  },
+
+  /** Le site comme app sur l'écran d'accueil. */
+  async application(g) {
+    const m = JSON.parse(readFileSync(join(SITE, "site.webmanifest"), "utf8")), html = readFileSync(join(SITE, "index.html"), "utf8");
+    const taille = nom => {
+      const o = readFileSync(join(SITE, nom.split("?")[0]));
+      return o.subarray(1, 4).toString() === "PNG" ? `${o.readUInt32BE(16)}x${o.readUInt32BE(20)} ${o[25]}` : "";       // 2 : sans transparence
+    };
+    g.verifier("Manifeste : adresses relatives, plein écran, icônes PNG aux bonnes tailles", m.start_url === "./" && m.scope === "./" && m.display === "standalone" && m.icons.length === 3 && m.icons.every(i => taille(i.src) === i.sizes + " 2") && m.icons.some(i => i.purpose === "maskable"));
+    g.verifier("iPhone : icône PNG de 180 points sans transparence, nom court, plein écran", taille(/rel="apple-touch-icon" href="([^"]+)"/.exec(html)[1]) === "180x180 2" && /apple-mobile-web-app-capable" content="yes"/.test(html) && /apple-mobile-web-app-title" content="Lecteur"/.test(html));
+    const faux = await new FauxGitHub(DEPARTS, { contenu: CONTENU }).demarrer(), p = await Page.ouvrir(faux);
+    const { url, errors, data } = await p.envoyer("Page.getAppManifest"), refus = await p.envoyer("Page.getInstallabilityErrors");
+    g.verifier("Chrome lit le manifeste sans erreur, malgré la politique de sécurité, et propose l'installation", url.endsWith("site.webmanifest?v=2") && !errors.length && json(JSON.parse(data)) === json(m) && !refus.installabilityErrors.filter(x => x.errorId !== "in-incognito").length, json([url, errors, refus]));
+    return [p];
   },
 
   async contenu(g) {
@@ -642,7 +923,7 @@ const GROUPES = {
       const faux = await new FauxGitHub(DEPARTS, { contenu: CONTENU }).demarrer(), p = await Page.ouvrir(faux, { vitesse: 50 });
       await p.clic("Réglages");
       await f(faux, p, {
-        lectures: (de, a = Infinity) => demandes.filter(d => d.api === faux.api && d.methode === "GET" && d.chemin.includes("reglages.json") && d.quand >= de && d.quand < a).map(d => d.quand),
+        lectures: (de, a = Infinity) => demandes.filter(d => d.api === faux.api && d.methode === "GET" && d.chemin.endsWith("/contents/reglages.json?ref=main") && d.quand >= de && d.quand < a).map(d => d.quand),
         enregistrer: async volume => {
           await p.ecrire("champ-volume_max", volume);
           await p.enregistrer();
@@ -813,7 +1094,7 @@ const GROUPES = {
     faux.prive = true;
     await p.recharger();
     faux.action = () => "couper";
-    await p.recharger();
+    await p.recharger(null);
     await p.voir("GitHub ne répond pas");
     faux.action = () => null;
     await p.clic("Recommencer");
@@ -864,7 +1145,10 @@ const GROUPES = {
 
   async apparence(g) {
     const longues = Array.from({ length: 12 }, (_, i) => "spotify:playlist:" + String(i).padStart(22, "0"));
-    const faux = await new FauxGitHub({ ...DEPARTS, playlists: longues, volume_max: 300 }, { contenu: { playlists: longues.map((adresse, i) => ({ adresse, nom: i % 2 ? "M".repeat(60) : "Une playlist au nom assez long pour deux lignes", titres: 100 + i, erreur: i === 3 ? "Spotify refuse cette playlist : privée, supprimée, ou pas à ce compte" : null })) }, refuses: [{ reglage: "volume_max", raison: "attendu : de 0 à 100" }], recu: false, appliques: { playlists: longues } }).demarrer();
+    const faux = await new FauxGitHub({ ...DEPARTS, playlists: longues, volume_max: 300 }, { contenu: { playlists: longues.map((adresse, i) => ({ adresse, nom: i % 2 ? "M".repeat(60) : "Une playlist au nom assez long pour deux lignes", titres: 100 + i, erreur: i === 3 ? "Spotify refuse cette playlist : privée, supprimée, ou pas à ce compte" : null })) }, refuses: [{ reglage: "volume_max", raison: "attendu : de 0 à 100" }], recu: false, appliques: { playlists: longues },
+      lecture: { nom: "M".repeat(120), playlist: "Une playlist au nom assez long pour deux lignes", etat: "pause" }, volume: 100, spotify: { connecte: false }, versions: { soloist: "soloist 2.1.1.7 build 1 (20250101)", lecteur: "x".repeat(40) },
+      derniere_erreur: { texte: "playlist n° 2 non chargée", depuis: "2026-12-20T08:05" }, suggestions: [{ titre: "spotify:track:" + "A".repeat(22), nom: "M".repeat(100), playlist: "N".repeat(60), raison: "passé 3 fois", jours: ["2026-12-20", "2026-12-21", "2026-12-22"] }],
+      avis: Array.from({ length: 9 }, (_, i) => ({ avis: i % 2 ? "aime" : "naime_pas", nom: "Un titre assez long pour passer sur deux lignes " + i, moment: "2026-12-20T08:05:00" })), signaux: [{ signal: "passe", nom: "Un titre", moment: "2026-12-20T08:05:00" }] }).demarrer();
     const mesure = `(() => {
       const lum = c => { const [r, v, b] = c.match(/[\\d.]+/g).map(Number).map(x => (x /= 255) <= .04045 ? x / 12.92 : ((x + .055) / 1.055) ** 2.4); return .2126 * r + .7152 * v + .0722 * b; };
       const fond = e => { for (; e; e = e.parentElement) { const f = getComputedStyle(e).backgroundColor; if (!/, 0\\)|transparent/.test(f)) return f; } return "rgb(255, 255, 255)"; };
@@ -876,13 +1160,14 @@ const GROUPES = {
           if (c < 4.5) faibles.push(e.textContent.slice(0, 30) + " " + c.toFixed(1));
         }
         const r = e.getBoundingClientRect();
-        if (e.matches("button, input[type=text], input[type=password]") && (r.height < 43.5 || r.width < 43.5)) petits.push(e.textContent || e.id);
+        if (e.matches("button, a.bouton, input[type=text], input[type=password]") && (r.height < 43.5 || r.width < 43.5)) petits.push(e.textContent || e.id);
       }
       const sansNom = [...document.querySelectorAll("input")].filter(i => !i.labels.length).length;
-      return { deborde: document.documentElement.scrollWidth - innerWidth, faibles, petits, sansNom };
+      const hauts = new Set([...document.querySelectorAll("nav button")].filter(b => b.getClientRects().length).map(b => Math.round(b.getBoundingClientRect().top)));
+      return { deborde: document.documentElement.scrollWidth - innerWidth, faibles, petits, sansNom, lignes: hauts.size };
     })()`;
     const pages = [];
-    await Promise.all([[320, false], [390, true], [768, false], [1280, true]].map(async ([largeur, sombre]) => {
+    await Promise.all([[320, false], [360, false], [360, true], [390, true], [768, false], [1280, true]].map(async ([largeur, sombre]) => {
       const p = await Page.ouvrir(faux, { largeur, sombre });
       pages.push(p);
       const vues = [];
@@ -897,8 +1182,13 @@ const GROUPES = {
       await p.enregistrer("Un nombre de 0 à 100");
       vues.push(await p.js(mesure));
       if (sombre) await p.image(`reglages-sombre-${largeur}`);
-      const mal = vues.filter(v => v.deborde > 0 || v.faibles.length || v.petits.length || v.sansNom);
-      g.verifier(`Largeur ${largeur}, ${sombre ? "sombre" : "clair"} : rien ne dépasse, textes lisibles (contraste 4,5), boutons d'au moins 44 points, champs nommés`, !mal.length, json(mal).slice(0, 600));
+      for (const onglet of ["Maintenant", "Écoute", "Santé, à regarder"]) {
+        await p.clic(onglet);
+        vues.push(await p.js(mesure));
+        if (largeur <= 360) await p.image(`${onglet.slice(0, 5)}-${largeur}-${sombre ? "sombre" : "clair"}`);
+      }
+      const mal = vues.filter(v => v.lignes > (largeur < 360 ? 2 : 1) || v.deborde > 0 || v.faibles.length || v.petits.length || v.sansNom);
+      g.verifier(`Largeur ${largeur}, ${sombre ? "sombre" : "clair"} : ${largeur < 360 ? "" : "cinq onglets sur une ligne, "}rien ne dépasse, textes lisibles (contraste 4,5), boutons d'au moins 44 points, champs nommés`, !mal.length, json(mal).slice(0, 600));
     }));
     const c = await Page.ouvrir(faux, { connecte: false });
     await c.voir("Connexion");
@@ -919,13 +1209,22 @@ FauxGitHub.prototype.demarrer = function () {
   return veritable.call(this);
 };
 if (process.argv.includes("--serveur")) {
-  const faux = await new FauxGitHub({ ...DEPARTS, playlists: [P1, { adresse: P2, nom: "Calme" }] }, { contenu: CONTENU }).demarrer();
+  const titre = "spotify:track:" + "1".repeat(22), hier = new Date(Date.now() - JOUR).toISOString();       // tout est inventé
+  const montre = { contenu: CONTENU, lecture: { titre: "local:Histoires/ours.mp3", nom: "Le petit ours", playlist: "Histoires", etat: "lecture", source: "local" }, volume: 40,
+    spotify: { soloist: true, connecte: true }, place_libre_go: 12.3, versions: { lecteur: "1a2b3c4 2026-12-23", soloist: "soloist 2.1.1.7 build 1 (20261223)" }, derniere_erreur: null,
+    suggestions: [{ titre, nom: "Titre inventé", playlist: "Chansons", raison: "je n'aime pas", jours: [] }],
+    avis: [{ titre, avis: "naime_pas", nom: "Titre inventé", moment: hier, playlist: "Chansons" }, { titre, avis: "aime", nom: "Autre titre inventé", moment: hier, playlist: "Calme" }],
+    signaux: [{ moment: hier, signal: "passe", titre, nom: "Titre inventé", playlist: "Chansons" }] };
+  const faux = await new FauxGitHub().demarrer();
+  faux.regler({ ...DEPARTS, playlists: [P1, { adresse: P2, nom: "Calme" }, { adresse: P3, nom: "Voyage" }] }, 12);
+  faux.regler({ ...DEPARTS, playlists: [P1, { adresse: P2, nom: "Calme" }] }, 3);
+  faux.deposer(montre);
   console.log(`Site : ${faux.site}\nDépôt : ${DEPOT}\nFausse clé : ${CLE}\nCtrl+C pour arrêter.`);
-  await new Promise(() => setInterval(() => faux.deposer({ contenu: CONTENU }), 60000));      // le faux lecteur reçoit tout chaque minute
+  await new Promise(() => setInterval(() => faux.deposer(montre), 60000));      // le faux lecteur reçoit tout chaque minute
 }
 try {
   await chrome.demarrer();
-  await Promise.all(Object.entries(GROUPES).filter(([nom]) => !SEUL || nom === SEUL).map(async ([nom, essai]) => {
+  const lancer = groupes => Promise.all(groupes.filter(([nom]) => !SEUL || nom === SEUL).map(async ([nom, essai]) => {
     const g = new Groupe(nom);
     resultats.push(g);
     try {
@@ -936,6 +1235,10 @@ try {
       g.verifier("Le groupe va jusqu'au bout", false, e.stack.split("\n").slice(0, 6).join("\n    "));
     }
   }));
+  // « relecture » mesure des durées courtes : seul, après les autres
+  const mesure = ([nom]) => nom === "relecture", tous = Object.entries(GROUPES);
+  await lancer(tous.filter(x => !mesure(x)));
+  await lancer(tous.filter(mesure));
   const fin = new Groupe("ensemble");
   resultats.push(fin);
   const ecritures = demandes.filter(d => d.methode !== "GET");
@@ -944,7 +1247,7 @@ try {
   fin.verifier(`${demandes.length} demandes : la clé seulement dans l'en-tête prévu`, demandes.every(d => !/github_pat_/.test(d.chemin + d.corps + json({ ...d.entetes, authorization: "" }))));
   fin.verifier(`${consoles.length} messages de la console : la clé dans aucun`, !consoles.some(x => /github_pat_/.test(x)));
   if (ecrits.length) {
-    const code = "import json, sys; from lecteur import reglages\nfor t in json.load(sys.stdin):\n bons, refuses = reglages.lire_octets(t.encode())\n print(json.dumps([r for r in refuses if r['raison'] != \"ce réglage n'existe pas, ou ne se change pas depuis le dépôt\"]))";
+    const code = "import json, sys; from lecteur import reglages\nfor t in json.load(sys.stdin):\n bons, refuses = reglages.lire_octets(t.encode())\n print(json.dumps([r for r in refuses if r['raison'] != \"ce réglage n'existe pas, ou ne se change pas depuis le dépôt\" and 'mot inconnu ignoré' not in r['raison']]))";
     const lignes = execFileSync(PYTHON, ["-c", code], { cwd: RACINE, input: json(ecrits), encoding: "utf8" }).trim().split("\n");
     fin.verifier(`${ecrits.length} fichiers écrits par le site : le lecteur (Python) accepte tout`, lignes.length === ecrits.length && lignes.every(l => l === "[]"), [...new Set(lignes)].join().slice(0, 400));
   }

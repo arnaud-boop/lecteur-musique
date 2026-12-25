@@ -5,8 +5,9 @@
 globalThis.GitHub = (() => {
   const API = "https://api.github.com";
   const REGLAGES = "reglages.json", ETATS = ["etat-lecteur.json", "etat-simulateur.json"];
-  const DELAI = 15000, TAILLE_MAX = 512 * 1024;
+  const DELAI = 15000, TAILLE_MAX = 512 * 1024, LECTURES = 6;
   const FORME_CLE = /^github_pat_[A-Za-z0-9_]{20,240}$/;
+  const FORME_COMMIT = /^[0-9a-f]{40}$/;
   const FORME_DEPOT = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})\/[A-Za-z0-9._-]{1,100}$/;
 
   /** type : cle, depot, public, droit, attente, reseau, conflit ou reponse. Le texte est toujours à nous. */
@@ -36,8 +37,19 @@ globalThis.GitHub = (() => {
     return FORME_DEPOT.test(t) && !/\/\.{1,2}$/.test(t) ? t : null;
   }
 
+  /** L'état dans un fichier lu, ou null s'il est absent ou illisible. */
+  function enEtat(lu) {
+    try {
+      const etat = JSON.parse(lu.texte);
+      return etat !== null && typeof etat === "object" && !Array.isArray(etat) ? etat : null;
+    } catch {
+      return null;
+    }
+  }
+
   class Depot {
     #cle;
+    #versions = new Map();      // anciennes versions déjà lues : elles ne changent jamais
 
     constructor(nom, cle) {
       if (!FORME_DEPOT.test(nom) || !FORME_CLE.test(cle)) throw probleme("cle");
@@ -102,17 +114,52 @@ globalThis.GitHub = (() => {
       return this.#lire(REGLAGES, "main");
     }
 
+    /** Les changements d'un fichier, du plus récent au plus ancien : [{ commit, date }]. La date est celle de GitHub. */
+    async #historique(fichier, branche, bornes) {
+      const r = await this.#demander("GET", "/commits?" + new URLSearchParams({ sha: branche, path: fichier, ...bornes }));
+      if (r === null) return [];
+      if (!Array.isArray(r)) throw probleme("reponse");
+      return r.map(c => ({ commit: c?.sha, date: new Date(c?.commit?.committer?.date ?? NaN) }))
+        .filter(c => FORME_COMMIT.test(c.commit) && !Number.isNaN(c.date.getTime()));
+    }
+
+    /** Un fichier tel qu'il était dans ce commit : { texte, sha }, ou null. */
+    async #ancien(fichier, commit) {
+      const nom = `${fichier} ${commit}`;
+      if (!this.#versions.has(nom)) this.#versions.set(nom, await this.#lire(fichier, commit));
+      return this.#versions.get(nom);
+    }
+
+    /**
+     * reglages.json depuis cette date, du plus ancien au plus récent, avec la version d'avant pour comparer :
+     * [{ date, texte, sha, avant }]. Au plus les 100 derniers changements.
+     */
+    async anciensReglages(depuis) {
+      const recents = await this.#historique(REGLAGES, "main", { since: depuis.toISOString(), per_page: 100 });
+      const avant = recents.length < 100 ? await this.#historique(REGLAGES, "main", { until: depuis.toISOString(), per_page: 1 }) : [];
+      const versions = [...avant.map(c => ({ ...c, avant: true })), ...recents.map(c => ({ ...c, avant: false })).reverse()];
+      for (let i = 0; i < versions.length; i += LECTURES)       // quelques demandes à la fois
+        await Promise.all(versions.slice(i, i + LECTURES).map(async v => Object.assign(v, await this.#ancien(REGLAGES, v.commit) ?? { texte: null, sha: null })));
+      return versions;
+    }
+
+    /** Le dernier état déposé avant cette date, ou null. */
+    async etatAvant(date) {
+      for (const fichier of ETATS) {
+        const [dernier] = await this.#historique(fichier, "etat", { until: date.toISOString(), per_page: 1 });
+        const etat = dernier && enEtat(await this.#ancien(fichier, dernier.commit));
+        if (etat) return etat;
+      }
+      return null;
+    }
+
     /** L'état du lecteur, sinon celui du simulateur, sinon null. */
     async lireEtat() {
       const dossier = await this.#demander("GET", "/contents/?ref=etat");
       const presents = Array.isArray(dossier) ? dossier.map(f => f?.name) : [];
       for (const fichier of ETATS.filter(f => presents.includes(f))) {
-        const lu = await this.#lire(fichier, "etat");
-        if (!lu) continue;
-        try {
-          const etat = JSON.parse(lu.texte);
-          if (etat !== null && typeof etat === "object" && !Array.isArray(etat)) return { etat, simulateur: fichier !== ETATS[0] };
-        } catch { /* illisible : comme absent */ }
+        const etat = enEtat(await this.#lire(fichier, "etat"));
+        if (etat) return { etat, simulateur: fichier !== ETATS[0] };
       }
       return null;
     }

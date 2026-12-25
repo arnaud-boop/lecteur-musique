@@ -1,10 +1,11 @@
 "use strict";
 
-// La page : connexion, onglets Contenu et Réglages, enregistrement. Tout texte venu du dépôt, de
-// Spotify ou d'un podcast passe par el(), donc par textContent : jamais comme du HTML.
+// La page : connexion, onglets Contenu et Réglages, enregistrement. Les trois autres onglets sont dans vues.js.
 (() => {
   if (window.top !== window.self) return;       // jamais dans la page d'un autre site
   const R = Regles, { Depot, Probleme, adresseDepot, FORME_CLE } = GitHub;
+  const { el, bouton, texteCourt, majuscule, pluriel, jourSimple, dateSimple } = Outils;
+  const ONGLETS = [["maintenant", "Maintenant"], ["ecoute", "Écoute"], ["contenu", "Contenu"], ["reglages", "Réglages"], ["sante", "Santé"]];
   const ACTUALISER = 60000;                     // relecture quand la page est visible
   const VITE = 15000, PRESSE = 180000;          // après « Enregistrer », tant qu'un réglage est en attente : 3 min au plus
   const FERMER = 10000;                         // « Enregistré » se ferme seul
@@ -34,7 +35,7 @@
 
   const s = {
     depot: null,
-    onglet: "contenu",
+    onglet: "maintenant",
     fichier: null,          // { donnees, sha, abime } : reglages.json, dernière lecture
     lecteur: null,          // { etat, simulateur }, ou null
     vues: null,             // les valeurs du fichier, complétées par l'état du lecteur
@@ -49,37 +50,12 @@
     relu: 0, presse: 0,     // moments : dernière relecture demandée, fin de la relecture rapide
     occupe: false, serie: 0,
     retard: false,          // du nouveau est lu, mais pas encore montré
+    retires: null,          // { sha, etape, liste, erreur } : « Retirés récemment », pour cette version du fichier
+    noms: new Map(),        // identité -> nom d'origine d'un élément retiré
+    deplies: new Set(),     // longues listes montrées en entier
   };
 
-  // Petits outils
-
-  /** el("p", { class: "doux", onclick: f }, "texte", autreElement) */
-  function el(balise, attributs, ...enfants) {
-    const e = document.createElement(balise);
-    for (const [nom, valeur] of Object.entries(attributs || {})) {
-      if (valeur === null || valeur === undefined || valeur === false) continue;
-      if (nom.startsWith("on")) e.addEventListener(nom.slice(2), valeur);
-      else if (nom === "value" || nom === "checked" || nom === "disabled") e[nom] = valeur;
-      else e.setAttribute(nom, valeur === true ? "" : valeur);
-    }
-    e.append(...enfants.flat().filter(x => x !== null && x !== undefined && x !== false).map(x => typeof x === "string" ? insecable(x) : x));
-    return e;
-  }
-  /** Pas de retour à la ligne avant « », : ; ? ! » ni après « « ». */
-  const insecable = texte => texte.replace(/« /g, "«\u00a0").replace(/ ([»:;?!])/g, "\u00a0$1");
-  const bouton = (texte, onclick, attributs) => el("button", { type: "button", onclick, ...attributs }, texte);
-  const texteCourt = (x, longueur = 200) => typeof x === "string" ? x.slice(0, longueur) : "";
   const annoncer = texte => { $("annonce").textContent = texte; };
-  const pluriel = (n, mot) => `${n} ${mot}${n > 1 ? "s" : ""}`;
-
-  function dateSimple(texte) {
-    const d = new Date(texte instanceof Date || typeof texte === "string" ? texte : NaN);
-    if (Number.isNaN(d.getTime())) return "date inconnue";
-    const heure = d.toLocaleTimeString("fr-FR", { hour: "2-digit", minute: "2-digit" });
-    const jour = x => new Date(x.getFullYear(), x.getMonth(), x.getDate(), 12).getTime();
-    const ecart = Math.round((jour(new Date()) - jour(d)) / 86400000);
-    return (ecart === 0 ? "aujourd'hui" : ecart === 1 ? "hier" : "le " + d.toLocaleDateString("fr-FR")) + " à " + heure;
-  }
 
   /** Une question. Renvoie true si le parent dit oui. */
   function demander({ titre, contenu, oui, non = "Annuler", danger = false, pret = null }) {
@@ -180,9 +156,11 @@
       ranger = () => { s.souci = enProbleme(e); };
     }
     if (serie !== s.serie || s.occupe || !s.depot || document.querySelector("dialog")) return;
-    const montre = () => JSON.stringify([s.fichier, s.lecteur, s.souci?.message, s.valeurs]), avant = montre();
+    // Le temps qui passe change aussi la page : « éteint ou sans Internet », « aujourd'hui » devient « hier ».
+    const montre = () => JSON.stringify([s.fichier, s.lecteur, s.souci?.message, s.valeurs, s.lecteur && Etat.situation(s.lecteur.etat, s.lu)]), avant = montre();
+    const jour = s.jour;
     ranger();
-    if (montre() === avant && !s.retard) return;
+    if (montre() === avant && !s.retard && jour === new Date().toDateString()) return;
     if (s.souci?.type === "cle") return montrerConnexion(s.souci.message);
     if (!ecrit()) return dessiner();
     s.retard = true;
@@ -218,7 +196,7 @@
   async function connecter(nom, cle, garder) {
     const depot = new Depot(nom, cle);
     await depot.verifier();
-    if (s.depot?.nom !== nom && s.nomPrecedent !== nom) Object.assign(s, { base: null, valeurs: null, saisies: {}, sha: null });
+    if (s.depot?.nom !== nom && s.nomPrecedent !== nom) Object.assign(s, { base: null, valeurs: null, saisies: {}, sha: null, retires: null, noms: new Map() });
     s.depot = depot;
     s.serie++;
     const ranger = await charger();
@@ -278,7 +256,8 @@
       travail && el("p", {}, "Tes changements pas encore enregistrés seront perdus."),
       el("p", {}, "Il faudra coller une clé pour revenir. La clé existe toujours sur GitHub : supprime-la là-bas si l'appareil est perdu.")) })) return;
     for (const nom of ["cle", "depot", "brouillon"]) memoire.garder(nom, null);
-    Object.assign(s, { depot: null, nomPrecedent: null, fichier: null, lecteur: null, vues: null, base: null, sha: null, valeurs: null, saisies: {}, erreurs: {}, message: null });
+    Object.assign(s, { depot: null, nomPrecedent: null, fichier: null, lecteur: null, vues: null, base: null, sha: null, valeurs: null, saisies: {}, erreurs: {}, message: null,
+      retires: null, noms: new Map(), deplies: new Set() });
     montrerConnexion("");
     annoncer("Clé oubliée sur cet appareil.");
   }
@@ -437,7 +416,7 @@
   }
 
   const propose = x => PODCASTS_PROPOSES.find(p => [p.adresse, ...p.autres].some(a => R.identiteCourte(a) === R.identiteCourte(x.adresse)));
-  const nommer = (cle, x) => x.nom.trim() || lu(cle, x)?.nom || (cle === "playlists" ? `Playlist Spotify (...${x.adresse.slice(-4)})` : propose(x)?.nom || R.identite(x.adresse).split("/")[0]);
+  const nommer = (cle, x) => x.nom.trim() || lu(cle, x)?.nom || s.noms.get(R.identite(x.adresse)) || (cle === "playlists" ? `Playlist Spotify (...${x.adresse.slice(-4)})` : propose(x)?.nom || R.identite(x.adresse).split("/")[0]);
 
   function ajouter(cle, champ) {
     const r = (cle === "playlists" ? R.lienSpotify : R.adressePodcast)(s.saisies[champ] || "");
@@ -453,14 +432,14 @@
     dessiner(champ);
   }
 
-  /** Ajoute à la fin. Renvoie une erreur, ou null. */
-  function nouveau(cle, adresse) {
+  /** Ajoute à la fin. retire : l'élément tel qu'il était avant d'être retiré. Renvoie une erreur, ou null. */
+  function nouveau(cle, adresse, retire = null) {
     const liste = s.valeurs[cle], maximum = cle === "playlists" ? R.PLAYLISTS_MAX : R.PODCASTS_MAX;
     if (liste.some(x => R.identite(x.adresse) === R.identite(adresse)))
       return cle === "playlists" ? "Cette playlist est déjà dans la liste." : "Ce podcast est déjà dans la liste.";
     if (liste.length >= maximum) return `La liste est pleine : ${maximum} au plus.`;
     const ancien = s.base[cle].find(x => R.identite(x.adresse) === R.identite(adresse));    // retiré, puis remis : avec son nom
-    const x = ancien ? R.copie(ancien) : { adresse, nom: "", brut: null };
+    const x = ancien ? R.copie(ancien) : { adresse, nom: retire?.nom ?? "", brut: retire?.brut ?? null };
     changer(v => v[cle].push(x));
     annoncer(`« ${nommer(cle, x)} » ajouté à la liste. Pas encore enregistré.`);
     return null;
@@ -472,11 +451,60 @@
       el("p", {}, playlist ? "Elle disparaîtra de la liste du lecteur. Un titre en cours ira jusqu'au bout."
         : "Il disparaîtra de la liste du lecteur. Un épisode en cours ira jusqu'au bout."),
       !playlist && el("p", {}, "Ses épisodes seront effacés du lecteur après 30 jours, même ceux qui ont un cœur. Remis avant, il revient tel quel."),
-      el("p", { class: "doux" }, "Rien ne change avant « Enregistrer ».")) });
+      el("p", { class: "doux" }, "Rien ne change avant « Enregistrer ». Ensuite, « Retirés récemment » permet de ", playlist ? "la" : "le", " remettre pendant 30 jours.")) });
     if (!oui) return;
     s.ouvert = null;
     changer(v => { v[cle] = v[cle].filter(y => y.adresse !== x.adresse); }, "titre-" + cle);
     annoncer(`« ${nom} » retiré de la liste. Pas encore enregistré.`);
+  }
+
+  // Retirés récemment
+
+  /** Lit l'historique du fichier, une fois par version, quand l'onglet Contenu est ouvert. */
+  async function chargerRetires() {
+    const { depot, fichier } = s;
+    if (s.retires?.sha === fichier.sha) return;
+    const travail = s.retires = { sha: fichier.sha, etape: "lecture", liste: s.retires?.liste ?? [] };
+    try {
+      const { liste, noms } = fichier.sha ? await Retires.lire(depot, fichier, new Date()) : { liste: [], noms: new Map() };
+      if (s.retires !== travail) return;
+      Object.assign(travail, { etape: "lu", liste });
+      s.noms = new Map([...s.noms, ...noms]);
+    } catch (e) {
+      Object.assign(travail, { etape: "erreur", erreur: enProbleme(e).message });
+    }
+    if (s.retires === travail && s.depot === depot) $("retires")?.replaceWith(carteRetires());
+  }
+
+  /** Retirés dans le fichier, et retirés ici sans être encore enregistrés. */
+  function retires() {
+    const dans = (l, x) => l.some(y => R.identite(y.adresse) === R.identite(x.adresse));
+    const ici = R.LISTES.flatMap(cle => s.base[cle].filter(x => !dans(s.valeurs[cle], x)).map(x => ({ cle, date: null, ...x })));
+    return [...ici, ...s.retires.liste.filter(x => !dans(s.valeurs[x.cle], x) && !dans(s.base[x.cle], x))];
+  }
+
+  function remettre(x) {
+    const erreur = nouveau(x.cle, x.adresse, x);
+    if (erreur) s.message = { texte: erreur, grave: true };
+    dessiner("titre-" + x.cle);
+  }
+
+  function carteRetires() {
+    const { etape, erreur } = s.retires, liste = retires();
+    return el("section", { class: "carte", id: "retires" }, el("h2", {}, "Retirés récemment"),
+      el("p", { class: "doux" }, `Pendant ${Retires.GARDES} jours. Un podcast remis dans ce délai retrouve ses épisodes et ses cœurs.`),
+      liste.length > 0 && el("ul", { class: "liste" }, liste.map(x => {
+        const nom = nommer(x.cle, x), playlist = x.cle === "playlists", e = playlist ? "e" : "", id = `${x.cle}:${x.adresse}`;
+        return el("li", {}, el("div", { class: "ligne" }, el("div", { class: "quoi" }, el("b", {}, nom), el("span", { class: "doux" },
+          `${playlist ? "Playlist" : "Podcast"}, ${x.date ? `retiré${e} le ${jourSimple(x.date)}` : `pas encore enregistré${e}`}`,
+          x.incomplete && ". Son adresse contient un code personnel : ajoute-le de nouveau avec son adresse entière.")),
+        !x.incomplete && bouton("Remettre", () => remettre(x), { "aria-label": `Remettre « ${nom} »`, "data-f": "remettre-" + id })));
+      })),
+      etape === "lecture" ? el("p", { class: "doux", role: "status" }, "Lecture...")
+        : etape === "erreur" ? el("div", {}, el("p", { class: "erreur" }, "Liste pas lue. " + erreur), el("div", { class: "actions" }, bouton("Recommencer", () => {
+          s.retires = null;
+          dessiner();
+        }, { "data-f": "relire-retires" }))) : !liste.length && el("p", {}, "Rien n'a été retiré."));
   }
 
   function deplacer(cle, i, pas, focus) {
@@ -490,20 +518,30 @@
     s.retard = false;
     const actif = document.activeElement, avant = focus || actif?.dataset?.f, curseur = actif?.dataset?.f === avant ? actif?.selectionStart : null;
     $("onglets").hidden = false;
-    $("onglets").replaceChildren(...[["contenu", "Contenu"], ["reglages", "Réglages"]].map(([cle, texte]) => bouton(texte, () => {
+    const aujourdhui = new Date(), alerte = s.lecteur !== null && Etat.alertes(s.lecteur.etat, aujourdhui).length > 0;
+    s.jour = aujourdhui.toDateString();
+    $("onglets").replaceChildren(...ONGLETS.map(([cle, texte]) => bouton(texte, () => {
       s.onglet = cle;
       dessiner();
       window.scrollTo(0, 0);
-    }, { "aria-current": s.onglet === cle ? "page" : null, "data-f": "onglet-" + cle })));
-    const x = suivis();
-    $("page").replaceChildren(...[...avis(), carteLecteur(x), ...(s.onglet === "contenu" ? [listePlaylists(x), listePodcasts(x)]
-      : [reglages(x), carteAppareil()])].filter(Boolean));
+    }, { "aria-current": s.onglet === cle ? "page" : null, "data-f": "onglet-" + cle, ...(cle === "sante" && alerte ? { class: "alerte", "aria-label": "Santé, à regarder" } : {}) })));
+    if (s.onglet === "contenu") chargerRetires();
+    $("page").replaceChildren(...[...avis(), ...pageDe(s.onglet, aujourdhui)].filter(Boolean));
     dessinerBarre();
     if (!avant) return;
     const cible = document.querySelector(`[data-f="${CSS.escape(avant)}"]`);
     // Un bouton devenu gris (premier ou dernier de la liste) laisse la place à son voisin.
     (cible?.disabled ? cible.parentElement.querySelector("button:not(:disabled)") : cible)?.focus({ preventScroll: !focus });
     if (cible && curseur !== null && curseur !== undefined && cible.type === "text") cible.setSelectionRange(curseur, curseur);
+  }
+
+  function pageDe(onglet, aujourdhui) {
+    if (Object.hasOwn(Vues, onglet)) return Vues[onglet](s.lecteur, { lu: s.lu, aujourdhui, deplies: s.deplies, nommer, basculer: cle => {
+      if (!s.deplies.delete(cle)) s.deplies.add(cle);
+      dessiner("montrer-" + cle);
+    } });
+    const x = suivis();
+    return [carteLecteur(x), ...(onglet === "contenu" ? [listePlaylists(x), listePodcasts(x), carteRetires()] : [reglages(x), carteAppareil()])];
   }
 
   function dessinerBarre() {
@@ -551,7 +589,7 @@
       refuses.length > 0 && el("p", {}, "Refusé : " + refuses.join(", ") + ". Le lecteur garde l'ancien réglage."),
       attente.length > 0 && el("p", {}, "En attente : " + attente.join(", ") + "."),
       !refuses.length && !attente.length && etat && Object.keys(suivis).length > 0 && el("p", {}, "Le lecteur a reçu tous les réglages."),
-      etat ? el("p", { class: "doux" }, `Dernières nouvelles : ${dateSimple(etat.date)}${s.lecteur.simulateur ? " (Simulateur)" : ""}.`)
+      etat ? el("p", { class: "doux" }, Vues.nouvelles(s.lecteur))
         : el("p", { class: "doux" }, "Le lecteur n'a encore rien envoyé."),
       etat?.veille === true ? el("p", { class: "doux" }, "Il est en veille : il n'envoie rien, et lira les réglages à son réveil.")
         : attente.length > 0 && el("p", { class: "doux" }, "Il répond en 1 à 2 minutes. S'il est éteint, en veille ou sans Internet, il recevra les réglages plus tard."),
@@ -571,7 +609,7 @@
     const id = `${cle}:${x.adresse}`, nom = nommer(cle, x), infos = lu(cle, x), feminin = cle === "playlists", erreur = s.erreurs[id];
     const neuf = !s.base[cle].some(y => y.adresse === x.adresse);
     const detail = neuf ? "Pas encore enregistré" + (feminin ? "e" : "")
-      : infos?.erreur ? (infos.nombre !== null ? pluriel(infos.nombre, feminin ? "titre" : "épisode") + ". " : "") + infos.erreur[0].toUpperCase() + infos.erreur.slice(1)
+      : infos?.erreur ? (infos.nombre !== null ? pluriel(infos.nombre, feminin ? "titre" : "épisode") + ". " : "") + majuscule(infos.erreur)
         : infos && infos.nombre !== null ? pluriel(infos.nombre, feminin ? "titre" : "épisode") : `Pas encore lu${feminin ? "e" : ""} par le lecteur`;
     const ouvert = s.ouvert === id;
     return el("li", {}, el("div", { class: "ligne" },
@@ -678,7 +716,7 @@
   async function demarrer() {
     const nom = memoire.lire("depot"), cle = memoire.lire("cle");
     if (typeof nom !== "string" || typeof cle !== "string") return montrerConnexion("");
-    $("page").replaceChildren(el("p", { class: "doux", role: "status" }, "Lecture des réglages..."));
+    $("page").replaceChildren(el("p", { class: "doux", role: "status" }, "Lecture..."));
     try {
       await connecter(nom, cle, false);
     } catch (e) {
