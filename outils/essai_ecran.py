@@ -33,7 +33,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import controle_materiel as controle  # noqa: E402
 import essais_communs as communs  # noqa: E402
-from essais_communs import attendre  # noqa: E402
+from essais_communs import P1, P2, attendre, erreurs_vues, vraies_playlists  # noqa: E402
 from PIL import Image  # noqa: E402
 
 from lecteur import pirate_audio, rendu, spotify_web  # noqa: E402
@@ -626,40 +626,20 @@ def essai_son(g):
 
 # Connexion à Spotify
 
-P1, P2 = "spotify:playlist:un", "spotify:playlist:deux"
-_un_spotify = threading.Lock()
-
-
 @contextmanager
 def faux_spotify(g):
-    """Le vrai code de spotify_web.py, avec les fichiers du groupe et un serveur sur ce Mac."""
-    with _un_spotify:
-        serveur = communs.Serveur()
-        for p, nom in ((P1, "Une"), (P2, "Deux")):
-            pid = p.rsplit(":", 1)[1]
-            serveur.route(f"/playlists/{pid}", corps=json.dumps({"name": nom, "images": []}).encode())
-            serveur.route(f"/playlists/{pid}/items", corps=json.dumps(
-                {"items": [{"item": {"uri": "spotify:track:x", "name": "X"}}], "next": None}).encode())
-        avant = spotify_web.JETON, spotify_web.CONFIG, spotify_web.LOCAL, spotify_web.API, spotify_web._post_token
-        spotify_web.LOCAL, spotify_web.API = g.local, serveur.base
-        spotify_web.JETON, spotify_web.CONFIG = g.local / "spotify_token.json", g.local / "config.json"
-        spotify_web.CONFIG.write_text('{"spotify_client_id": "identifiant"}')
-        try:
-            yield serveur
-        finally:
-            spotify_web.JETON, spotify_web.CONFIG, spotify_web.LOCAL, spotify_web.API, spotify_web._post_token = avant
-
-
-def vraies_playlists(L):
-    L.biblio.charger_playlist = lambda uri: Bibliotheque.charger_playlist(L.biblio, uri)
+    serveur = communs.Serveur()
+    for p, nom in ((P1, "Une"), (P2, "Deux")):
+        pid = p.rsplit(":", 1)[1]
+        serveur.route(f"/playlists/{pid}", corps=json.dumps({"name": nom, "images": []}).encode())
+        serveur.route(f"/playlists/{pid}/items", corps=json.dumps(
+            {"items": [{"item": {"uri": "spotify:track:x", "name": "X"}}], "next": None}).encode())
+    with communs.spotify_web_du_groupe(g, serveur.base):
+        yield serveur
 
 
 def ecrire_jeton(expire=3600):
     spotify_web._ecrire_jeton({"access_token": "essai", "refresh_token": "essai", "expires_in": expire})
-
-
-def erreurs_vues(L):
-    return [p["erreur"] for p in L.etat_pour_parents()["contenu"]["playlists"]]
 
 
 def essai_sans_jeton(g):
@@ -730,7 +710,7 @@ def essai_connexion(g):
         spotify_web._post_token = lambda params: vus.append(params) or {
             "access_token": "a", "refresh_token": "r", "expires_in": 3600}
         messages = Messages()
-        avant = spotify_web.webbrowser, spotify_web.sys
+        avant = spotify_web.webbrowser, spotify_web.sys, vars(spotify_web).get("print", print)
         spotify_web.print = messages
         spotify_web.webbrowser = types.SimpleNamespace(open=lambda url: ouverts.append(url) or True)
 
@@ -770,8 +750,7 @@ def essai_connexion(g):
             connecter()
             g.verifier("Sans config.json : un message clair", "config.json absent" in resultat["fin"], resultat["fin"])
         finally:
-            spotify_web.webbrowser, spotify_web.sys = avant
-            del spotify_web.print
+            spotify_web.webbrowser, spotify_web.sys, spotify_web.print = avant
             os.environ.update(environnement)
 
 

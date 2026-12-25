@@ -43,7 +43,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from . import config, reglages, rendu, reseau, spotify_web
-from .bibliotheque import RAISON_AUTORISATION, Bibliotheque, charger_locales, raison_spotify
+from .bibliotheque import RAISON_AUTORISATION, Bibliotheque, charger_locales, nature_echec, raison_spotify
 from .configuration import Configuration
 from .echange import DERNIER_DEPOT, Echange, nom_etat
 from .etat import AVIS_MAX, SIGNAUX_MAX, Etat
@@ -75,6 +75,7 @@ DUREES_SUPERPOSITION = {"coeur": DUREE_COEUR, "coeur_retire": DUREE_COEUR,
                         "triste": DUREE_TRISTE, "triste_retire": DUREE_TRISTE,
                         "volume": DUREE_VOLUME}
 RECHARGER_PLAYLISTS = 600.0
+RELIRE_AU_RETOUR = 60.0       # quand Internet revient : playlists relues au plus une fois par minute
 VERIFIER_AUTORISATION = 2.0   # sans autorisation de Spotify : on regarde si elle vient d'arriver
 VERIFIER_INTERNET = 30.0
 ARRET_PODCASTS = 60.0     # en veille, après l'attente maximale : temps laissé au téléchargement pour s'arrêter
@@ -177,6 +178,9 @@ class Lecteur:
         self.prochain_chargement = 0.0
         self.sans_autorisation = None   # playlists pas lues faute d'autorisation : empreinte du jeton à ce moment
         self.prochaine_autorisation = 0.0
+        self.lecture_ratee = False      # dernière lecture : une playlist au moins manque ou vient de sa copie
+        self.retour_internet = None     # après une coupure : « attendu », puis « vu » jusqu'à la relecture
+        self.prochaine_relecture = 0.0
         self.chargement_demande = 0     # numéro de la dernière lecture des playlists demandée
         self.chargement_recu = 0        # numéro de la dernière reçue
         self.playlists_attente = None   # nouvelles playlists des parents, pas encore appliquées
@@ -305,6 +309,7 @@ class Lecteur:
                     if spotify_web.empreinte() != self.sans_autorisation:
                         self.sans_autorisation = None
                         self._recharger_playlists()
+                self._relire_au_retour(maintenant)
                 # Wi-Fi coupé (veille) ou pas encore reconnecté : inutile de chercher Internet.
                 # Au réveil, on regarde dès que le Wi-Fi est revenu.
                 if maintenant >= self.prochaine_verification and self.wifi.connecte():
@@ -328,6 +333,9 @@ class Lecteur:
             if ev[2] > self.chargement_recu:
                 self.chargement_recu = ev[2]
                 self.erreurs_playlists, self.sans_autorisation = ev[3], ev[4]
+                self.lecture_ratee = bool(ev[5] & {"coupure", "panne"})
+                if "coupure" in ev[5] and not self.retour_internet:
+                    self.retour_internet = "attendu"    # coupure trop courte pour la vérification
                 self.dossiers = [p for p in ev[1] if p.get("source") == "local"]
                 self._playlists_chargees([p for p in ev[1] if p.get("source") != "local"])
         elif genre == "reseau":
@@ -335,6 +343,8 @@ class Lecteur:
                 print("Internet :", "disponible" if ev[1] else "indisponible", flush=True)
                 self.sans_spotify_depuis = time.monotonic()
             self.en_ligne = ev[1]
+            if self.retour_internet == "attendu" and not self._hors_ligne():
+                self.retour_internet = "vu"
         elif genre == "simulation":
             self._simulation_hors_ligne(ev[1])
         elif genre == "appel":
@@ -345,18 +355,20 @@ class Lecteur:
         self._sale = True
 
     def _charger_playlists(self, numero=0):
-        resultat, erreurs = [], {}
+        resultat, erreurs, echecs = [], {}, set()
         empreinte = spotify_web.empreinte()
         for i, uri in enumerate(self.autorisees, 1):
             try:
                 playlist = self.biblio.charger_playlist(uri)
                 playlist["source"] = "spotify"
+                echecs.add(playlist.pop("echec", None))
                 resultat.append(playlist)
                 if playlist.get("erreur"):
                     erreurs[uri] = playlist["erreur"]
             except Exception as e:
                 print("Playlist non chargée :", uri, e, flush=True)
                 erreurs[uri] = raison_spotify(e)
+                echecs.add(nature_echec(e))
                 self._noter_erreur(f"playlist n° {i} non chargée")
         # Autorisation absente ou expirée : le lecteur continue avec ce qu'il a, et guette la nouvelle.
         sans_autorisation = empreinte if RAISON_AUTORISATION in erreurs.values() else None
@@ -367,11 +379,24 @@ class Lecteur:
             resultat += charger_locales(Path(self.cfg["dossier_musique"]))
         except Exception as e:
             print("Musique du lecteur non lue :", e, flush=True)
-        self.q.put(("playlists", resultat, numero, erreurs, sans_autorisation))
+        self.q.put(("playlists", resultat, numero, erreurs, sans_autorisation, echecs))
 
     def _recharger_playlists(self):
         """Les fichiers ont changé (nouvel épisode de podcast) : on relit les playlists."""
         self.prochain_chargement = 0.0
+
+    def _relire_au_retour(self, t):
+        """Internet revient après une lecture ratée des playlists : on les relit sans attendre
+        l'heure. Si la dernière lecture était bonne, une coupure ne change rien."""
+        if self._hors_ligne():
+            self.retour_internet = "attendu"
+        elif self.retour_internet == "vu" and self.chargement_recu >= self.chargement_demande:
+            if not self.lecture_ratee:
+                self.retour_internet = None
+            elif t >= self.prochaine_relecture:
+                print("Internet est revenu : playlists relues", flush=True)
+                self.retour_internet, self.prochaine_relecture = None, t + RELIRE_AU_RETOUR
+                self._recharger_playlists()
 
     def _playlists_chargees(self, spotify):
         """spotify : ses playlists Spotify. Les dossiers viennent de self.dossiers."""

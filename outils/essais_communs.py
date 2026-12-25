@@ -17,6 +17,7 @@ import threading
 import time
 import traceback
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from email.utils import format_datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -26,8 +27,8 @@ from xml.sax.saxutils import escape, quoteattr
 from PIL import Image
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from lecteur import app, config, configuration, podcasts, wifi  # noqa: E402
-from lecteur.bibliotheque import charger_locales  # noqa: E402
+from lecteur import app, bibliotheque, config, configuration, podcasts, spotify_web, wifi  # noqa: E402
+from lecteur.bibliotheque import Bibliotheque, charger_locales  # noqa: E402
 
 SPOTIFY = "spotify:playlist:essai"
 TITRES_SPOTIFY = [f"spotify:track:essai{k}" for k in range(1, 5)]
@@ -230,7 +231,8 @@ def preparer(bavard=False):
     app.reseau.internet_disponible = lambda delai=3.0: True
     app.traceback.print_exc = lambda: ERREURS.append(repr(sys.exc_info()[1]))
     if not bavard:
-        app.print = podcasts.print = wifi.print = configuration.print = lambda *a, **k: None
+        for module in (app, bibliotheque, configuration, podcasts, spotify_web, wifi):
+            module.print = lambda *a, **k: None
 
 
 def attendre(condition, delai=3.0):
@@ -240,6 +242,43 @@ def attendre(condition, delai=3.0):
             return True
         time.sleep(0.02)
     return bool(condition())
+
+
+# Connexion à Spotify
+
+P1, P2 = "spotify:playlist:un", "spotify:playlist:deux"
+un_spotify = threading.Lock()
+
+
+@contextmanager
+def spotify_web_du_groupe(g, base):
+    """Le vrai code de spotify_web.py, avec les fichiers du groupe et un serveur sur ce Mac (base).
+    Un seul groupe à la fois : ces réglages sont communs."""
+    noms = ("LOCAL", "JETON", "CONFIG", "API", "TOKEN_URL", "_post_token")
+    with un_spotify:
+        avant = {nom: getattr(spotify_web, nom) for nom in noms}
+        spotify_web.LOCAL, spotify_web.API, spotify_web.TOKEN_URL = g.local, base, base + "/api/token"
+        spotify_web.JETON, spotify_web.CONFIG = g.local / "spotify_token.json", g.local / "config.json"
+        spotify_web.CONFIG.write_text('{"spotify_client_id": "identifiant"}')
+        try:
+            yield
+        finally:
+            # Le lecteur s'arrête avant le retour des vraies adresses : il n'appelle jamais le vrai Spotify.
+            for L in g._lecteurs:
+                L.arreter()
+            time.sleep(0.15)
+            for L in g._lecteurs:
+                L.taches.shutdown(wait=True, cancel_futures=True)
+            for nom, valeur in avant.items():
+                setattr(spotify_web, nom, valeur)
+
+
+def vraies_playlists(L):
+    L.biblio.charger_playlist = lambda uri: Bibliotheque.charger_playlist(L.biblio, uri)
+
+
+def erreurs_vues(L):
+    return [p["erreur"] for p in L.etat_pour_parents()["contenu"]["playlists"]]
 
 
 # Groupe d'essais
@@ -288,8 +327,9 @@ class Groupe:
         cfg.update(plus)
         return cfg
 
-    def lecteur(self, cfg=None, wifi_simule=None, avant_demarrage=None):
-        """Crée et démarre un lecteur dans le dossier local/ du groupe, et attend qu'il soit prêt."""
+    def lecteur(self, cfg=None, wifi_simule=None, avant_demarrage=None, manquent=0):
+        """Crée et démarre un lecteur dans le dossier local/ du groupe, et attend qu'il soit prêt.
+        manquent : nombre de playlists que l'essai empêche d'arriver."""
         cfg = cfg or self.cfg()
         with _creation:
             config.LOCAL, config.CACHE = self.local, self.local / "cache"
@@ -307,7 +347,7 @@ class Groupe:
         if avant_demarrage:
             avant_demarrage(L)
         L.demarrer()
-        attendu = len(cfg.get("playlists") or []) + len(charger_locales(self.musique))
+        attendu = len(cfg.get("playlists") or []) + len(charger_locales(self.musique)) - manquent
         attendre(lambda: L.ecran != "chargement" and len(L.playlists) == attendu
                  and L.soloist_ok and L.spotify_connecte, 5)
         self.L = L

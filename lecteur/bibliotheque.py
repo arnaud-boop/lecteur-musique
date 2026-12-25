@@ -7,10 +7,14 @@
   les fichiers sont joués dans l'ordre de leur nom. Un podcast affiche son titre.
 """
 import hashlib
+import http.client
+import io
 import json
+import os
 import re
 import threading
 import time
+import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -134,6 +138,35 @@ def raison_spotify(erreur):
     return "Spotify n'a pas donné cette playlist au dernier essai"
 
 
+def _ecrire_d_un_coup(fichier, octets):
+    """À côté, puis d'un coup : une coupure de courant laisse l'ancien fichier ou le nouveau."""
+    tmp = fichier.with_suffix(".tmp")
+    try:
+        with open(tmp, "wb") as f:
+            f.write(octets)
+            f.flush()
+            os.fsync(f.fileno())
+        tmp.replace(fichier)
+    except OSError:
+        tmp.unlink(missing_ok=True)     # disque plein : une moitié de fichier ne doit pas prendre la place
+        raise
+
+
+def _decoder(octets):
+    """L'image entière. Une image abîmée ou coupée donne une erreur."""
+    return Image.open(io.BytesIO(octets)).convert("RGB")
+
+
+def nature_echec(erreur):
+    """« refus » : Spotify a répondu non, relire ne changerait rien. « coupure » : pas de réponse,
+    sans doute pas d'Internet. « panne » : une autre erreur, qui peut passer."""
+    if isinstance(erreur, SansAutorisation) or (isinstance(erreur, SpotifyRefuse) and erreur.code in (400, 403, 404)):
+        return "refus"
+    if isinstance(erreur, (OSError, http.client.HTTPException)) and not isinstance(erreur, urllib.error.HTTPError):
+        return "coupure"
+    return "panne"
+
+
 class Bibliotheque:
     def __init__(self, sur_change):
         self.sur_change = sur_change  # appelé quand une image vient d'arriver
@@ -144,12 +177,14 @@ class Bibliotheque:
         self._en_cours = set()
         self._echecs = {}
         self._verrou = threading.Lock()
+        self._verrou_copies = threading.Lock()
         self._pool = ThreadPoolExecutor(max_workers=3, thread_name_prefix="image")
         self._appareil = None
 
     # Playlists
 
     def charger_playlist(self, uri):
+        """La playlist lue chez Spotify. Sinon sa dernière copie, avec « echec » (voir nature_echec)."""
         pid = _id(uri)
         fichier = self.dossier / "playlists" / f"{pid}.json"
         try:
@@ -187,15 +222,37 @@ class Bibliotheque:
                 "image": _image_adaptee(meta.get("images"), 300),
                 "titres": titres,
             }
-            fichier.write_text(json.dumps(playlist, ensure_ascii=False))
-            return playlist
         except Exception as e:
-            if fichier.exists():
-                playlist = json.loads(fichier.read_text())
-                if isinstance(e, SansAutorisation) or (isinstance(e, SpotifyRefuse) and e.code in (400, 403, 404)):
-                    playlist["erreur"] = raison_spotify(e)  # pas une simple coupure : les parents doivent le savoir
+            playlist = self._lire_copie(fichier)
+            if not playlist:
+                raise
+            playlist["echec"] = nature_echec(e)
+            if playlist["echec"] == "refus":
+                playlist["erreur"] = raison_spotify(e)  # pas une simple coupure : les parents doivent le savoir
+            return playlist
+        try:
+            self._ecrire_copie(fichier, playlist)
+        except OSError as e:
+            print("Copie de la playlist non gardée :", e, flush=True)
+        return playlist
+
+    def _ecrire_copie(self, fichier, playlist):
+        with self._verrou_copies:       # deux lectures peuvent finir en même temps
+            _ecrire_d_un_coup(fichier, json.dumps(playlist, ensure_ascii=False).encode())
+
+    def _lire_copie(self, fichier):
+        """La dernière version connue. None si elle n'existe pas, ou si elle est abîmée : elle sera
+        refaite à la prochaine lecture réussie."""
+        try:
+            playlist = json.loads(fichier.read_text(encoding="utf-8"))
+            if playlist["uri"] and playlist["nom"] and isinstance(playlist["titres"], list):
                 return playlist
-            raise
+        except FileNotFoundError:
+            return None
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+        print("Copie de playlist abîmée, pas utilisée :", fichier.name, flush=True)
+        return None
 
     # Images (téléchargées en arrière-plan)
 
@@ -207,33 +264,55 @@ class Bibliotheque:
         with self._verrou:
             if cle in self._images:
                 return self._images[cle]
-            if cle in self._en_cours or time.time() - self._echecs.get(url, 0) < ATTENTE_APRES_ECHEC:
+            # Une adresse à la fois, même en deux tailles : un seul téléchargement, une seule écriture.
+            # La deuxième taille est redemandée quand la première arrive (sur_change).
+            if url in self._en_cours or time.time() - self._echecs.get(url, 0) < ATTENTE_APRES_ECHEC:
                 return None
-            self._en_cours.add(cle)
+            self._en_cours.add(url)
         self._pool.submit(self._preparer, url, taille)
         return None
 
     def _preparer(self, url, taille):
-        cle = (url, taille)
         try:
-            if not url.startswith("http"):
-                fichier = Path(url)   # pochette d'une playlist du lecteur
+            if url.startswith("http"):
+                img = self._image_internet(url)
             else:
-                fichier = self.dossier / "images" / (hashlib.sha1(url.encode()).hexdigest() + ".jpg")
-            if not fichier.exists():
-                req = urllib.request.Request(url, headers={"User-Agent": "lecteur-musique"})
-                with urllib.request.urlopen(req, timeout=15) as r:
-                    fichier.write_bytes(r.read())
-            img = Image.open(fichier).convert("RGB").resize((taille, taille), Image.LANCZOS)
-            with self._verrou:
-                self._images[cle] = img
-            self.sur_change()
+                img = _decoder(Path(url).read_bytes())      # pochette d'une playlist du lecteur : jamais effacée
+            img = img.resize((taille, taille), Image.LANCZOS)
         except Exception:
-            with self._verrou:
+            img = None
+        with self._verrou:
+            self._en_cours.discard(url)
+            if img is None:
                 self._echecs[url] = time.time()
-        finally:
-            with self._verrou:
-                self._en_cours.discard(cle)
+            else:
+                self._images[(url, taille)] = img
+        if img is not None:
+            self.sur_change()
+
+    def _image_internet(self, url):
+        """L'image gardée dans cache/images, sinon téléchargée. Une image gardée abîmée est retirée :
+        elle sera téléchargée à nouveau après l'attente habituelle."""
+        fichier = self.dossier / "images" / (hashlib.sha1(url.encode()).hexdigest() + ".jpg")
+        if fichier.exists():
+            octets = fichier.read_bytes()       # lecture impossible : l'image n'est pas forcément abîmée
+            try:
+                return _decoder(octets)
+            except MemoryError:
+                raise
+            except Exception:
+                print("Image abîmée, retirée du cache :", fichier.name, flush=True)
+                fichier.unlink()
+                raise
+        req = urllib.request.Request(url, headers={"User-Agent": "lecteur-musique"})
+        with urllib.request.urlopen(req, timeout=15) as r:
+            octets = r.read()
+        img = _decoder(octets)                  # illisible : elle n'est pas gardée
+        try:
+            _ecrire_d_un_coup(fichier, octets)
+        except OSError as e:
+            print("Image non gardée :", e, flush=True)
+        return img
 
     # Lecture à un titre précis, avec l'API Web
 
