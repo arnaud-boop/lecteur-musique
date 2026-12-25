@@ -3,10 +3,13 @@
 - reglages.json, sur la branche main : écrit par les parents, jamais par le lecteur. Lu toutes
   les minutes quand il y a Internet. S'il n'a pas changé, GitHub répond « 304 » : c'est gratuit.
 - etat-lecteur.json (le Pi) ou etat-simulateur.json (tout autre ordinateur), sur la branche
-  etat : écrit par le lecteur, seulement si quelque chose change, au plus toutes les 5 min. Une
-  exception : chaque nouvelle version de reglages.json donne un dépôt dès qu'elle est en place,
-  pour que les parents voient vite « reçu » ou « refusé ». Les 5 min repartent de ce dépôt.
-  Un dernier dépôt est fait au début de la veille, avant la coupure du Wi-Fi.
+  etat : écrit par le lecteur, seulement si quelque chose change, au plus toutes les 5 min.
+  Trois exceptions :
+  - chaque nouvelle version de reglages.json donne un dépôt dès qu'elle est en place, pour que
+    les parents voient vite « reçu » ou « refusé ». Les 5 min repartent de ce dépôt ;
+  - un dernier dépôt est fait au début de la veille, avant la coupure du Wi-Fi ;
+  - après 30 min sans dépôt, le même état est déposé avec une nouvelle date : le site sait ainsi
+    que le lecteur est allumé et connecté. Jamais pendant la veille.
 
 Tout se passe dans un fil à part. Il ne touche jamais à l'état du lecteur : il lui demande un
 instantané, et lui donne les réglages reçus, que le lecteur applique dans son propre fil.
@@ -18,6 +21,7 @@ import os
 import threading
 import time
 import traceback
+from datetime import datetime
 
 from . import depot, reglages
 from .depot import Attente, Conflit, Depot, Panne, Refus
@@ -31,6 +35,8 @@ FICHIER_SUIVI = "echange.json"
 PAS = 1.0                   # le fil regarde toutes les secondes s'il a du travail
 LECTURE = 60.0              # réglages lus toutes les minutes
 DEPOT = 300.0               # état déposé au plus toutes les 5 min
+RAPPEL = 1800.0             # lecteur éveillé, rien de changé : état déposé quand même après 30 min. 0 : jamais.
+                            # Le site attend 45 min avant de le dire éteint (SILENCE, docs/etat.js)
 RELECTURE = 15.0            # nouveaux réglages en place : l'état attend au plus 15 s les titres d'une nouvelle playlist
 EXAMEN = 30.0               # l'état a-t-il changé ? regardé toutes les 30 s, quand un dépôt est permis
 DEMARRAGE = 20.0            # premier examen : laisser le lecteur charger ses playlists
@@ -73,7 +79,8 @@ class Echange:
         self._signature_cle = None          # pour voir que le fichier de la clé a changé
         self._sha = None                    # version connue de notre fichier d'état
         self._empreinte = None              # état déposé en dernier, sans sa date
-        self._doute = None                  # (texte, empreinte, version dite) d'un dépôt coupé : reçu ou non ?
+        self._depose_heure = None           # heure de GitHub au dernier dépôt, gardée après un redémarrage
+        self._doute = None                  # (texte, empreinte, version dite, heure) d'un dépôt coupé : reçu ou non ?
         self._dite = self.version           # dernière version de reglages.json en place dans un état déposé
         self._nouveaux = None               # moment où une nouvelle version est arrivée, pas encore dite
         self._patience = 0.0                # en place : jusqu'à quand attendre les titres
@@ -300,25 +307,44 @@ class Echange:
         empreinte = empreinte_etat(etat)
         if self._doute and self._deja_recu() and not self._dernier.is_set():
             return                          # le dépôt coupé était arrivé : les 5 min comptent depuis lui
-        if empreinte == self._empreinte:
+        pareil = empreinte == self._empreinte
+        if pareil:
             self._dire_version(dite)
-            return
+            if not self._rappel():
+                return
         # Vérifié à chaque dépôt : l'état ne doit jamais aller dans un dépôt devenu public.
         if self._depot.infos().get("private") is not True:
             raise DepotPublic()
-        texte = en_texte(etat)
-        self._doute = (texte, empreinte, dite)      # si la réponse se perd, on saura vérifier
+        # La date de l'état est l'heure de GitHub, reçue à l'instant : celle du Pi peut être fausse, et
+        # le site compte le temps sans nouvelles. Si GitHub ne la donne pas, c'est celle du lecteur.
+        heure = date = None
+        if self._depot.heure is not None:
+            heure = self._depot.heure[0] + time.monotonic() - self._depot.heure[1]
+            date = datetime.fromtimestamp(heure).astimezone().isoformat(timespec="seconds")
+        elif pareil:
+            return                          # une date fausse ne donnerait aucune nouvelle
+        texte = en_texte(etat, date)
+        self._doute = (texte, empreinte, dite, heure)       # si la réponse se perd, on saura vérifier
         self._ecrire(texte)
-        self._depot_fait(texte, empreinte, dite)
+        self._depot_fait(texte, empreinte, dite, heure)
+
+    def _rappel(self):
+        """Rien n'a changé : faut-il déposer quand même, pour dire que le lecteur est allumé ? Compté
+        avec l'heure sûre de GitHub : c'est juste aussi après un redémarrage, quand l'horloge du Pi
+        ne sait pas combien de temps il est resté éteint."""
+        heure = self.heure_sure()
+        if not RAPPEL or heure is None or self._dernier.is_set():
+            return False
+        return self._depose_heure is None or abs(heure - self._depose_heure) >= RAPPEL
 
     def _deja_recu(self):
         """Un dépôt a été coupé avant la réponse de GitHub : le fichier est-il arrivé ?"""
-        texte, empreinte, dite = self._doute
+        texte, empreinte, dite, heure = self._doute
         self._sha = self._depot.empreinte(self.fichier_etat, BRANCHE_ETAT)
         self._doute = None
         if self._sha != depot.empreinte_git(texte):
             return False
-        self._depot_fait(texte, empreinte, dite)
+        self._depot_fait(texte, empreinte, dite, heure)
         return True
 
     def _ecrire(self, texte):
@@ -355,15 +381,16 @@ class Echange:
         if dite == self.version:
             self._nouveaux = None
 
-    def _depot_fait(self, texte, empreinte, dite):
+    def _depot_fait(self, texte, empreinte, dite, heure):
         self._sha, self._empreinte, self._doute = depot.empreinte_git(texte), empreinte, None
+        self._depose_heure = heure
         self._depose = time.monotonic()
         self._prochain_depot = self._depose + DEPOT
         self._dire_version(dite)
         try:
             tmp = self.dossier / (FICHIER_SUIVI + ".tmp")
             tmp.write_text(json.dumps({"fichier": self.fichier_etat, "empreinte": empreinte, "moment": time.time(),
-                                       "version": dite}))
+                                       "version": dite, "heure": heure}))
             tmp.replace(self.dossier / FICHIER_SUIVI)
         except OSError:
             pass                            # au pire, un dépôt de plus après un redémarrage
@@ -378,6 +405,8 @@ class Echange:
             depuis = time.time() - float(suivi["moment"])
             self._empreinte = str(suivi["empreinte"])
             self._dite = suivi.get("version", self.version)
+            heure = suivi.get("heure")
+            self._depose_heure = None if heure is None else float(heure)
             if self._dite != self.version:
                 self._arrivee()
             if 0 <= depuis < DEPOT:         # l'heure du Pi peut être fausse au démarrage

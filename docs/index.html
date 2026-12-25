@@ -2,20 +2,29 @@
 <html lang="fr">
 <head>
 <meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src https://api.github.com; base-uri 'none'; form-action 'none'; require-trusted-types-for 'script'">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src https://api.github.com; manifest-src 'self'; base-uri 'none'; form-action 'none'; require-trusted-types-for 'script'">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="robots" content="noindex, nofollow">
 <meta name="referrer" content="no-referrer">
 <meta name="color-scheme" content="light dark">
 <meta name="theme-color" content="#f3f4fa" media="(prefers-color-scheme: light)">
 <meta name="theme-color" content="#121626" media="(prefers-color-scheme: dark)">
 <title>Lecteur musique</title>
-<link rel="icon" href="icone.svg?v=1" type="image/svg+xml">
-<link rel="stylesheet" href="style.css?v=1">
-<script src="podcasts.js?v=1" defer></script>
-<script src="regles.js?v=1" defer></script>
-<script src="github.js?v=1" defer></script>
-<script src="site.js?v=1" defer></script>
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Lecteur">
+<link rel="manifest" href="site.webmanifest?v=2">
+<link rel="icon" href="icone.svg?v=2" type="image/svg+xml">
+<link rel="apple-touch-icon" href="icone-180.png?v=2">
+<link rel="stylesheet" href="style.css?v=2">
+<script src="podcasts.js?v=2" defer></script>
+<script src="regles.js?v=2" defer></script>
+<script src="outils.js?v=2" defer></script>
+<script src="github.js?v=2" defer></script>
+<script src="etat.js?v=2" defer></script>
+<script src="retires.js?v=2" defer></script>
+<script src="vues.js?v=2" defer></script>
+<script src="site.js?v=2" defer></script>
 </head>
 <body>
 <header><h1>Lecteur musique</h1><nav id="onglets" aria-label="Pages" hidden></nav></header>

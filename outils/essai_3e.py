@@ -21,6 +21,7 @@ import subprocess
 import sys
 import threading
 import time
+from datetime import datetime
 from email.utils import formatdate
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
@@ -55,7 +56,7 @@ class FauxGitHub:
         self.objets, self.demandes, self.depots = {}, [], []
         self.action = lambda methode, chemin: None
         self.verrou = threading.Lock()
-        self.decalage = 0       # secondes ajoutées à l'heure donnée par GitHub
+        self.decalage = 0       # secondes ajoutées à l'heure donnée par GitHub. None : pas d'heure
         faux = self
 
         class Requete(BaseHTTPRequestHandler):
@@ -65,7 +66,7 @@ class FauxGitHub:
                 pass
 
             def date_time_string(self, timestamp=None):
-                return formatdate(time.time() + faux.decalage, usegmt=True)
+                return "" if faux.decalage is None else formatdate(time.time() + faux.decalage, usegmt=True)
 
             def _repondre(self, code, corps=b"", entetes=(), couper=False):
                 self.send_response(code)
@@ -176,6 +177,20 @@ class FauxGitHub:
 
     def nombre(self, methode=None, bout=""):
         return sum(1 for d in list(self.demandes) if (methode in (None, d["methode"])) and bout in d["chemin"])
+
+
+class Temps:
+    """Le module time, avec une avance propre à chaque fil : des heures passent pour un seul groupe
+    d'essais. L'horloge du lecteur (time.time) n'avance pas avec : elle est fausse, comme sur un Pi."""
+
+    def __init__(self):
+        self.fil = threading.local()
+
+    def monotonic(self):
+        return time.monotonic() + getattr(self.fil, "avance", 0)
+
+    def __getattr__(self, nom):
+        return getattr(time, nom)
 
 
 class Parent:
@@ -402,6 +417,15 @@ def essai_depot(g):
     p.deposer()
     g.verifier("L'état change : pas de dépôt avant 5 min, puis un seul", tot == 2 and len(faux.depots) == 3 and faux.etat()["volume"] == 40
                and faux.etat()["place_libre_go"] == 31.0)
+    faux.decalage = 5 * 3600                # l'horloge du lecteur a 5 h de retard
+    p.contenu["volume"] = 45
+    p.deposer()
+    faux.decalage = 0
+    ecart = datetime.fromisoformat(faux.etat()["date"]).timestamp() - time.time()
+    g.verifier("La date de l'état vient de GitHub, même si l'horloge du lecteur est fausse", abs(ecart - 5 * 3600) < 5, str(ecart))
+    p.contenu["volume"] = 40
+    p.deposer()
+    del faux.depots[-2:]
     faux.branches["etat"]["etat-simulateur.json"] = b"change ailleurs"
     p.contenu["volume"] = 50
     p.deposer()
@@ -463,6 +487,106 @@ def essai_depot(g):
     p4.contenu["volume"] = 98
     p4.deposer()
     g.verifier("Dépôt privé qui devient public : les dépôts s'arrêtent", len(public.depots) == 1)
+
+
+# Rien ne change : l'état est déposé quand même après 30 min
+
+def essai_rappel(g):
+    faux = FauxGitHub()
+    faux.regler(volume_max=80)
+    fil = echange.time.fil
+    fil.avance = 0
+
+    def passer(p, minutes, saut=0):
+        """Le lecteur regarde toutes les 30 s. Renvoie le nombre de dépôts."""
+        n = len(faux.depots)
+        for _ in range(round(minutes * 2)):
+            fil.avance += 30
+            if faux.decalage is not None:
+                faux.decalage += 30 + saut
+            p.e.tour()
+        return len(faux.depots) - n
+
+    def rallumer(p, eteint):
+        """Le lecteur est resté éteint. Au démarrage, son compteur repart et son horloge est fausse."""
+        faux.decalage += eteint * 60
+        fil.avance = 0
+        p2 = Parent(g, faux)
+        p2.contenu = dict(p.contenu)
+        return p2
+
+    def age():
+        """Minutes depuis la date du dernier état, à l'heure de GitHub."""
+        return (time.time() + faux.decalage - datetime.fromisoformat(faux.etat()["date"]).timestamp()) / 60
+
+    p = Parent(g, faux)
+    premier = passer(p, 2)
+    n, ages = len(faux.depots), []
+    for _ in range(185 * 2):
+        passer(p, 0.5)
+        ages.append(age())
+    lus = [json.loads(d[3]) for d in faux.depots[n - 1:]]
+    dates = [datetime.fromisoformat(x.pop("date")).timestamp() for x in lus]
+    ecarts = [round((b - a) / 60, 1) for a, b in zip(dates, dates[1:])]
+    g.verifier("Éveillé 3 h sans rien changer : le même état est déposé toutes les 30 min, pas plus",
+               premier == 1 and len(ecarts) == 6 and all(30 <= e <= 31 for e in ecarts) and all(x == lus[0] for x in lus), str(ecarts))
+    g.verifier("Son âge reste loin des 45 min du site", max(ages) < 31.5, f"{max(ages):.1f} min")
+
+    passer(p, 30 - age() + 1)
+    passer(p, 15)
+    p.contenu["volume"] = 35
+    change = passer(p, 1)
+    calme = passer(p, 28)
+    g.verifier("Un changement dépose l'état, et les 30 min repartent de là", (change, calme, passer(p, 3)) == (1, 0, 1))
+
+    p.contenu["veille"] = True
+    p.e.veille()
+    p.e.tour()
+    n, d = len(faux.depots), len(faux.demandes)
+    passer(p, 10 * 60)
+    g.verifier("Veille de 10 h : aucun dépôt ni aucune demande, le dernier état dit « veille »",
+               len(faux.depots) == n and len(faux.demandes) == d and faux.etat()["veille"] is True)
+    p.contenu["veille"] = False
+    p.e.reprendre()
+    g.verifier("Au réveil : un seul dépôt", passer(p, 5) == 1 and faux.etat()["veille"] is False)
+
+    p = rallumer(p, eteint=10)
+    court = passer(p, 10), passer(p, 12)
+    p = rallumer(p, eteint=180)
+    long = passer(p, 3), age() < 3, passer(p, 20)
+    g.verifier("Rallumé dans le même état : après 10 min, rien avant les 30 min ; après 3 h, un seul dépôt tout de suite",
+               court == (0, 1) and long == (1, True, 0), f"{court} {long}")
+    suivi = g.local / echange.FICHIER_SUIVI
+    suivi.write_text(json.dumps({k: v for k, v in json.loads(suivi.read_text()).items() if k != "heure"}))
+    p = rallumer(p, eteint=0)
+    g.verifier("Suivi écrit par une version d'avant, sans l'heure : un dépôt, puis toutes les 30 min", (passer(p, 5), passer(p, 20)) == (1, 0))
+
+    passer(p, 30 - age() + 1)
+    saute = passer(p, 40, saut=3600)
+    ensuite = passer(p, 3)
+    garde, faux.decalage = faux.decalage, None
+    sans = passer(p, 40)
+    faux.decalage = garde + 40 * 60
+    g.verifier("Heure pas sûre, ou pas donnée par GitHub : rien ; dès qu'elle est sûre : un dépôt",
+               (saute, ensuite, sans, passer(p, 3)) == (0, 1, 0, 1), f"{saute} {ensuite} {sans}")
+
+    passer(p, 29 - age())
+    n, puts = len(faux.depots), faux.nombre("PUT")
+    faux.action = lambda methode, chemin: (503, {}) if methode == "PUT" else None
+    passer(p, 1.5)
+    for _ in range(20):
+        p.e.tour()
+    essais = faux.nombre("PUT") - puts
+    pause = p.e._pause_depot > echange.time.monotonic()
+    faux.action = lambda methode, chemin: "couper après" if methode == "PUT" else None
+    passer(p, 0.5)
+    recu = len(faux.depots) - n
+    faux.action = lambda methode, chemin: None
+    g.verifier("Dépôt raté : l'attente prévue, sans essai en plus. Reçu mais réponse perdue : reconnu, pas déposé deux fois",
+               essais in (1, 2) and pause and recu == 1 and passer(p, 28) == 0 and passer(p, 3) == 1, f"{essais} {pause} {recu}")
+    p.en_ligne = False
+    d = len(faux.demandes)
+    g.verifier("Sans Internet : aucune demande", passer(p, 60) == 0 and len(faux.demandes) == d)
 
 
 # Dépôt de l'état juste après de nouveaux réglages
@@ -1433,6 +1557,8 @@ def essai_retire_30_jours(g):
     heure[0] = t0 + 29.95 * JOUR
     pod.verifier()
     remis = marque(A) is None
+    g.verifier("Remis au bout de 29 jours : tous ses épisodes sont là, rien n'est téléchargé de nouveau",
+               remis and sorted(A.glob("*.mp3")) == episodes and a.telecharges() == 3)
     liste[0] = recue[0] = [b.https]
     pod.verifier()
     heure[0] += 29 * JOUR
@@ -1649,7 +1775,7 @@ def essai_etat(g):
     g.dans_la_boucle(lambda: L._jouer_local(1, 0))
     a = L.etat_pour_parents()
     time.sleep(1.2)
-    b = L.etat_pour_parents()
+    b = dict(L.etat_pour_parents(), place_libre_go=a["place_libre_go"])      # le disque du Mac bouge tout seul
     g.verifier("Fichier hors ligne en cours : son titre et sa playlist ; l'état ne bouge pas pendant l'écoute",
                a["lecture"] == {"titre": "local:Fichiers 1/01 - Premier.m4a", "nom": "Premier", "playlist": "Fichiers 1",
                                 "etat": "lecture", "source": "local"} and a == b, str(a["lecture"]))
@@ -1678,7 +1804,7 @@ def essai_etat(g):
 
 
 ESSAIS = [essai_reglages, essai_cas_communs, essai_podcast_retire, essai_retire_30_jours, essai_heure_sure, essai_meme_podcast,
-          essai_playlist_refusee, essai_lecture, essai_depot, essai_reponse_rapide,
+          essai_playlist_refusee, essai_lecture, essai_depot, essai_rappel, essai_reponse_rapide,
           essai_reponse_du_lecteur, essai_spotify_pour_parents, essai_refus, essai_certificat, essai_cle, essai_reglages_en_direct,
           essai_nom_affiche, essai_podcast_https, essai_playlist_retiree, essai_retiree_en_pause, essai_retiree_puis_remise, essai_retiree_cas_rares, essai_veille, essai_etat]
 
@@ -1723,6 +1849,7 @@ def main():
     # Durées raccourcies : une minute devient 0,3 s, cinq minutes 2 s.
     echange.PAS, echange.LECTURE, echange.DEPOT, echange.EXAMEN, echange.DEMARRAGE = 0.05, 0.3, 2.0, 0.2, 0.3
     echange.RELECTURE = 1.0
+    echange.time = depot.time = Temps()
     app.DERNIER_DEPOT = 1.0
     wifi.WifiSimule.PORT_PAGE = 0       # un port libre : plusieurs séries peuvent tourner en même temps
     echange.ESPACER_PANNE = (0.5, 4.0)
