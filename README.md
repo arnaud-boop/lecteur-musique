@@ -179,6 +179,8 @@ musique/
 - Sans Internet, ou si Soloist n'est pas connecté au compte Spotify, les playlists
   Spotify sont grisées. Si Spotify s'arrête faute d'Internet, le lecteur affiche la
   première playlist hors ligne.
+- Les playlists Spotify sont relues toutes les 10 min. Si la dernière lecture a échoué, elles le sont
+  aussi dès qu'Internet revient, au plus une fois par minute.
 - Lecture : mpv sur le Pi ; AVFoundation (macOS) dans le simulateur, sans rien
   installer. Le simulateur a une case « Simuler une coupure d'Internet », et affiche
   sous l'écran le titre en cours, sa position, sa durée et le volume (pour les essais :
@@ -422,6 +424,9 @@ dossier `/docs` > Save. L'adresse apparaît sur la même page, après 10 min au 
 - `outils/controle_materiel.py` : contrôle de l'écran, des boutons, du son et de la vitesse sur le Pi.
 - `outils/essai_ecran.py` : essais automatiques de l'écran et des boutons du Pi, avec une fausse
   carte, de l'outil de contrôle et de la connexion à Spotify.
+- `outils/essai_demarrage.py` : essais automatiques du démarrage : Internet ou horloge en retard,
+  coupure de courant pendant l'écriture d'une playlist, d'une image ou du jeton. Avec un faux Spotify
+  sur ce Mac.
 - `outils/essai_3e.py` : essais automatiques de l'échange avec le dépôt privé et des podcasts
   retirés, avec un faux GitHub sur ce Mac : aucun essai n'appelle le vrai.
 - `outils/essai_site.mjs` : essais automatiques du site, avec un faux GitHub et un Chrome caché
@@ -449,4 +454,6 @@ Le dossier `local/` est ignoré par Git. Il contient :
 - `avancement.json` : les morceaux déjà entendus des longues histoires
 - `positions.json` : où elle en est dans les longues histoires
 - `musique/` : les fichiers audio hors ligne, dont les podcasts téléchargés
-- `cache/` : playlists et images gardées pour aller plus vite
+- `cache/` : playlists et images gardées pour aller plus vite. Sans Internet, le lecteur montre la
+  dernière copie de chaque playlist. Une copie abîmée est refaite à la lecture suivante, une image
+  abîmée est téléchargée à nouveau
