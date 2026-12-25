@@ -13,6 +13,33 @@ aucun jeton. Les réglages et l'état du lecteur sont dans un dépôt privé sé
 
 Les boutons se cliquent à la souris, ou avec les touches A, B, X et Y du clavier.
 
+## Écran et boutons du Pi
+
+L'écran et les quatre boutons sont ceux d'une carte Pirate Audio (écran ST7789, 240 x 240). Pas
+encore essayé sur la vraie carte.
+
+- Le lecteur les prend avec la variable `LECTEUR_ECRAN=pirate-audio`. Sans elle, il lance le
+  simulateur, comme sur le Mac.
+- Pour voir le simulateur du Pi depuis le Mac : arrêter le simulateur du Mac, ouvrir un tunnel avec
+  `ssh -L 8090:127.0.0.1:8090 lecteur@ADRESSE_DU_PI`, puis, dans cette fenêtre :
+  1. `systemctl --user stop lecteur`
+  2. `cd /opt/lecteur && python3 -m lecteur`, et ouvrir http://127.0.0.1:8090 sur le Mac.
+  3. Pour finir : Ctrl+C, puis `systemctl --user start lecteur`
+- Écran éteint ou veille : la lumière de l'écran est coupée. À l'arrêt du lecteur aussi.
+- Écran ou boutons absents : le lecteur continue. Une ligne dans son journal dit pourquoi, l'état le
+  dit aux parents, et il réessaie toutes les 30 s. L'écran ne répond jamais au Pi : un écran mal
+  enfoncé reste noir sans message. L'outil de contrôle sert à le voir.
+
+Contrôler la carte, sans Spotify ni Internet, lecteur arrêté :
+
+    systemctl --user stop lecteur
+    python3 outils/controle_materiel.py
+    systemctl --user start lecteur
+
+L'outil montre une image d'essai, puis du noir, demande chaque bouton, joue un son très faible
+(-30 dB) à gauche puis à droite, et mesure la vitesse du dessin et la part du processeur. Une seule
+partie : ajouter `ecran`, `boutons`, `son` ou `vitesse`.
+
 ## Les boutons
 
 A en haut à gauche, B en bas à gauche, X en haut à droite, Y en bas à droite.
@@ -349,6 +376,7 @@ dossier `/docs` > Save. L'adresse apparaît sur la même page, après 10 min au 
 - `lecteur/app.py` : écrans, boutons et protections.
 - `lecteur/rendu.py` : dessin des écrans (240 x 240 pixels).
 - `lecteur/simulateur.py` : écran et boutons dans le navigateur.
+- `lecteur/pirate_audio.py` : écran et boutons du Pi (carte Pirate Audio).
 - `lecteur/soloist.py` : connexion à l'API WebSocket de Soloist.
 - `lecteur/bibliotheque.py` : playlists, titres et images (API Web de Spotify,
   et dossiers de fichiers hors ligne).
@@ -369,7 +397,10 @@ dossier `/docs` > Save. L'adresse apparaît sur la même page, après 10 min au 
   `installation/cle-depot.sh`.
 - `lecteur/version.txt` : rempli par `git archive` avec le numéro et la date du commit.
 - `lecteur/spotify_web.py` : connexion à l'API Web de Spotify (méthode PKCE,
-  sans secret). Première connexion : `python3 lecteur/spotify_web.py`
+  sans secret). Première connexion : `python3 lecteur/spotify_web.py`. Sans navigateur (le Pi), il
+  affiche l'adresse à ouvrir sur le Mac. Sans autorisation, ou quand elle a expiré, le lecteur montre
+  les fichiers et les podcasts, l'état dit pourquoi les playlists manquent, et elles reviennent
+  seules dès que la connexion est faite.
 - `installation/` : script d'installation sur le Pi, services et mode d'emploi.
 - `docs/` : le site des parents. `index.html` et `style.css` : la page. `site.js` : connexion, onglets,
   enregistrement, Contenu et Réglages. `vues.js` : Maintenant, Écoute et Santé. `etat.js` : lecture
@@ -388,6 +419,9 @@ dossier `/docs` > Save. L'adresse apparaît sur la même page, après 10 min au 
   date simulée et une lecture accélérée.
 - `outils/essai_wifi.py` : essais automatiques du mode configuration Wi-Fi, avec de faux
   réseaux.
+- `outils/controle_materiel.py` : contrôle de l'écran, des boutons, du son et de la vitesse sur le Pi.
+- `outils/essai_ecran.py` : essais automatiques de l'écran et des boutons du Pi, avec une fausse
+  carte, de l'outil de contrôle et de la connexion à Spotify.
 - `outils/essai_3e.py` : essais automatiques de l'échange avec le dépôt privé et des podcasts
   retirés, avec un faux GitHub sur ce Mac : aucun essai n'appelle le vrai.
 - `outils/essai_site.mjs` : essais automatiques du site, avec un faux GitHub et un Chrome caché
