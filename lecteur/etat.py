@@ -72,11 +72,11 @@ class Etat:
             return None
 
     @staticmethod
-    def _sans_parametres(podcast):
-        """L'adresse d'un podcast payant peut contenir un code personnel après « ? ». Le site sait
+    def _sans_parametres(podcast, cle="flux"):
+        """L'adresse d'un podcast payant (ou d'une radio) peut contenir un code personnel après « ? ». Le site sait
         ainsi que l'adresse n'est pas entière, et ne la recopie pas dans les réglages."""
         if isinstance(podcast, dict):
-            return {**podcast, "flux": Etat._sans_parametres(podcast.get("flux"))}
+            return {**podcast, cle: Etat._sans_parametres(podcast.get(cle))}
         debut, code, _ = str(podcast).partition("?")
         return debut + ("?…" if code else "")
 
@@ -91,7 +91,8 @@ class Etat:
             "volume": vu["volume"],
             "spotify": vu["spotify"],
             "reglages": {"appliques": {**vu["reglages"], "podcasts": [
-                self._sans_parametres(p) for p in vu["reglages"]["podcasts"] or []]}, "refuses": refuses,
+                self._sans_parametres(p) for p in vu["reglages"]["podcasts"] or []], "radios": [
+                self._sans_parametres(r, "adresse") for r in vu["reglages"].get("radios") or []]}, "refuses": refuses,
                 "version": version},
             "contenu": {"playlists": vu["contenu"]["playlists"],
                         "podcasts": [self._sans_parametres(p) for p in vu["contenu"]["podcasts"]]},

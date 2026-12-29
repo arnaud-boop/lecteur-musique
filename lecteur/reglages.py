@@ -8,7 +8,8 @@ Règles :
 - un réglage absent ne change rien ;
 - une playlist peut avoir un nom affiché, choisi par les parents. Un nom faux est ignoré seul :
   la playlist reste, avec son nom de Spotify ;
-- un mot inconnu dans une playlist ou un podcast est ignoré seul, et signalé ;
+- une radio a toujours un nom : un direct ne donne pas le sien ;
+- un mot inconnu dans une playlist, un podcast ou une radio est ignoré seul, et signalé ;
 - une raison ne répète jamais la valeur reçue ;
 - les bons réglages sont gardés dans local/reglages_recus.json, pour les redémarrages sans
   Internet. local/lecteur.json n'est jamais réécrit.
@@ -25,10 +26,11 @@ FORME_VERSION = re.compile(r"[0-9a-f]{40}")
 # La même forme que dans docs/regles.js : le site et le lecteur acceptent les mêmes adresses.
 FORME_FLUX = re.compile(r"https://[a-z0-9_-]+(\.[a-z0-9_-]+)+(:\d{1,5})?([/?#][!-~]*)?", re.IGNORECASE | re.ASCII)
 FORME_HTTP = re.compile(r"http://[!-~]*", re.IGNORECASE)
-NOM_MAX = 60                        # caractères du nom affiché d'une playlist ou d'un podcast
+NOM_MAX = 60                        # caractères du nom affiché d'une playlist, d'un podcast ou d'une radio
 PLAYLISTS_MAX = 50
 PODCASTS_MAX = 30
-FLUX_MAX = 1000                     # caractères de l'adresse d'un podcast
+RADIOS_MAX = 10
+FLUX_MAX = 1000                     # caractères de l'adresse d'un podcast ou d'une radio
 REFUS_MAX = 15                      # au plus 15 réglages refusés dans l'état
 
 
@@ -97,12 +99,17 @@ def _playlists(valeur, signaler):
     return list(resultat.values())
 
 
-def _flux(adresse, i):
+def _https(adresse, illisible):
+    """illisible : la raison donnée pour une adresse illisible, qui commence par « podcast n° 1 : »."""
     if isinstance(adresse, str) and FORME_HTTP.fullmatch(adresse):
-        raise Faux(f"podcast n° {i} : une adresse https:// est attendue")
+        raise Faux(f"{illisible.partition(' : ')[0]} : une adresse https:// est attendue")
     if not isinstance(adresse, str) or len(adresse) > FLUX_MAX or not FORME_FLUX.fullmatch(adresse):
-        raise Faux(f"podcast n° {i} : adresse de flux illisible")
+        raise Faux(illisible)
     return adresse
+
+
+def _flux(adresse, i):
+    return _https(adresse, f"podcast n° {i} : adresse de flux illisible")
 
 
 def _podcasts(valeur, signaler):
@@ -124,10 +131,28 @@ def _podcasts(valeur, signaler):
     return resultat
 
 
+def _radios(valeur, signaler):
+    resultat = {}
+    for i, radio in enumerate(_liste(valeur, RADIOS_MAX), 1):
+        if not isinstance(radio, dict):
+            raise Faux(f"radio n° {i} : une adresse et un nom sont attendus")
+        adresse = _https(radio.get("adresse"), f"radio n° {i} : adresse illisible")
+        try:
+            nom = _nom(radio.get("nom"))
+        except Faux as e:
+            raise Faux(f"radio n° {i} : {e}") from None
+        if not nom:
+            raise Faux(f"radio n° {i} : un nom est attendu")
+        _mots_inconnus(radio, ("adresse", "nom"), signaler, f"radio n° {i}")
+        resultat.setdefault(adresse, {"adresse": adresse, "nom": nom})      # deux fois la même : la première
+    return list(resultat.values())
+
+
 # Une veille de 0 min éteindrait le lecteur tout de suite, et 0 épisode effacerait tout : refusés.
 ACCEPTES = {
     "playlists": _playlists,
     "podcasts": _podcasts,
+    "radios": _radios,
     "episodes_par_podcast": _entier(1, 100),
     "volume": _entier(0, 100),
     "volume_max": _entier(0, 100),

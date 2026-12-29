@@ -136,7 +136,7 @@ PAGE = """<!doctype html>
   setInterval(() => {
     fetch('/etat').then(r => r.json()).then(e => {
       const c = e.en_cours;
-      temps.textContent = (c ? c.nom + ' : ' + mmss(c.position_s) + ' / ' + mmss(c.duree_s)
+      temps.textContent = (c ? c.nom + ' : ' + (c.direct ? 'en direct' : mmss(c.position_s) + ' / ' + mmss(c.duree_s))
                                + (c.en_pause ? ' (pause)' : '') + ', ' : '') + 'volume ' + e.volume + ' %';
       veille.textContent = (e.veille ? 'En veille' : 'Allumé') + ', Wi-Fi (simulé) : ' + e.wifi
                            + (e.podcasts_en_cours ? ', podcasts en cours de téléchargement' : '');

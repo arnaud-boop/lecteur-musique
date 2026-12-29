@@ -99,6 +99,8 @@
   function reprendreBrouillon() {
     const b = memoire.lire("brouillon");
     const liste = l => Array.isArray(l) && l.every(x => R.estObjet(x) && typeof x.adresse === "string" && typeof x.nom === "string");
+    // Un travail gardé par une ancienne version du site ne connaît pas les radios : il n'est pas perdu.
+    if (R.estObjet(b)) for (const v of [b.base, b.valeurs]) if (R.estObjet(v)) v.radios ??= [];
     const entier = v => R.estObjet(v) && R.VUS.every(cle => R.LISTES.includes(cle) ? liste(v[cle]) : v[cle] === null || typeof v[cle] === "number");
     if (!R.estObjet(b) || b.depot !== s.depot.nom || !entier(b.base) || !entier(b.valeurs)) return false;
     s.sha = b.sha;
@@ -267,7 +269,12 @@
   async function enregistrer() {
     if (s.occupe) return;
     s.message = null;
-    const attente = Object.entries({ lien: "Un lien de playlist", rss: "Une adresse de podcast" }).find(([champ]) => (s.saisies[champ] || "").trim());
+    const attente = Object.entries({
+      "lien": "Un lien de playlist est collé mais pas ajouté. Appuie sur « Ajouter », ou efface-le.",
+      "rss": "Une adresse de podcast est collée mais pas ajoutée. Appuie sur « Ajouter », ou efface-la.",
+      "radio": "L'adresse d'une radio est collée mais pas ajoutée. Appuie sur « Ajouter », ou efface-la.",
+      "radio-nom": "Le nom d'une radio est écrit, mais elle n'est pas ajoutée. Appuie sur « Ajouter », ou efface-le.",
+    }).find(([champ]) => (s.saisies[champ] || "").trim());
     s.erreurs = R.erreurs(s.base, s.valeurs);
     if (Object.keys(s.erreurs).length || attente) {
       const cle = Object.keys(s.erreurs)[0]?.split(":")[0];
@@ -275,7 +282,7 @@
       const long = Object.keys(s.erreurs).find(k => k.includes(":"));
       if (long) s.ouvert = long;
       s.message = { grave: true, texte: cle ? "Rien n'est enregistré : corrige d'abord ce qui est en rouge."
-        : attente[1] + " est collé mais pas ajouté. Appuie sur « Ajouter », ou efface-le." };
+        : attente[1] };
       return dessiner();
     }
     s.occupe = true;
@@ -404,9 +411,9 @@
     dessiner(focus);
   }
 
-  /** Le contenu lu par le lecteur pour une playlist ou un podcast : { nom, nombre, erreur }, ou null. */
+  /** Le contenu lu par le lecteur pour une playlist ou un podcast : { nom, nombre, erreur }, ou null. Une radio n'en a pas. */
   function lu(cle, x) {
-    const mot = cle === "playlists" ? "adresse" : "flux", contenu = s.lecteur?.etat.contenu;
+    const mot = R.ADRESSE[cle], contenu = s.lecteur?.etat.contenu;
     const trouver = liste => Array.isArray(liste) ? liste.find(y => R.estObjet(y) && typeof y[mot] === "string" && R.identiteCourte(y[mot]) === R.identiteCourte(x.adresse)) : null;
     const trouve = trouver(contenu?.[cle]);
     if (!trouve) return null;
@@ -415,47 +422,56 @@
     return { nom: choisi ? "" : texteCourt(trouve.nom), nombre: Number.isInteger(nombre) ? nombre : null, erreur: texteCourt(trouve.erreur) };
   }
 
-  const propose = x => PODCASTS_PROPOSES.find(p => [p.adresse, ...p.autres].some(a => R.identiteCourte(a) === R.identiteCourte(x.adresse)));
-  const nommer = (cle, x) => x.nom.trim() || lu(cle, x)?.nom || s.noms.get(R.identite(x.adresse)) || (cle === "playlists" ? `Playlist Spotify (...${x.adresse.slice(-4)})` : propose(x)?.nom || R.identite(x.adresse).split("/")[0]);
+  const PROPOSES = { playlists: [], podcasts: PODCASTS_PROPOSES, radios: RADIOS_PROPOSEES };
+  const propose = (cle, x) => PROPOSES[cle].find(p => [p.adresse, ...p.autres].some(a => R.identiteCourte(a) === R.identiteCourte(x.adresse)));
+  const nommer = (cle, x) => x.nom.trim() || lu(cle, x)?.nom || s.noms.get(R.identite(x.adresse)) || (cle === "playlists" ? `Playlist Spotify (...${x.adresse.slice(-4)})` : propose(cle, x)?.nom || R.identite(x.adresse).split("/")[0]);
 
+  const COLLER = { playlists: R.lienSpotify, podcasts: R.adressePodcast, radios: R.adresseRadio };
+
+  /** Ajoute ce que le parent a collé. Une radio a un deuxième champ, son nom. */
   function ajouter(cle, champ) {
-    const r = (cle === "playlists" ? R.lienSpotify : R.adressePodcast)(s.saisies[champ] || "");
-    const erreur = r.erreur || nouveau(cle, r.adresse);
-    if (erreur) {
-      s.erreurs[champ] = erreur;
-      return dessiner(champ);
+    const r = COLLER[cle](s.saisies[champ] || ""), champNom = champ + "-nom", nom = (s.saisies[champNom] || "").trim();
+    const erreurNom = R.erreurNom(cle, nom), erreur = r.erreur || !erreurNom && nouveau(cle, r.adresse, { nom });
+    for (const [c, e] of [[champ, erreur], [champNom, erreurNom]]) {
+      if (e) s.erreurs[c] = e;
+      else delete s.erreurs[c];
     }
-    delete s.erreurs[champ];
-    s.saisies[champ] = "";
+    if (erreur || erreurNom) return dessiner(erreur ? champ : champNom);
+    s.saisies[champ] = s.saisies[champNom] = "";
     if (r.note) s.message = { texte: r.note };
     garderBrouillon();
     dessiner(champ);
   }
 
-  /** Ajoute à la fin. retire : l'élément tel qu'il était avant d'être retiré. Renvoie une erreur, ou null. */
-  function nouveau(cle, adresse, retire = null) {
-    const liste = s.valeurs[cle], maximum = cle === "playlists" ? R.PLAYLISTS_MAX : R.PODCASTS_MAX;
+  const FEMININ = cle => cle !== "podcasts";
+
+  /** Ajoute à la fin. avec : { nom, brut } d'une radio neuve, ou d'un élément retiré. Renvoie une erreur, ou null. */
+  function nouveau(cle, adresse, avec = null) {
+    const liste = s.valeurs[cle], maximum = R.MAXIMUMS[cle];
     if (liste.some(x => R.identite(x.adresse) === R.identite(adresse)))
-      return cle === "playlists" ? "Cette playlist est déjà dans la liste." : "Ce podcast est déjà dans la liste.";
+      return { playlists: "Cette playlist", podcasts: "Ce podcast", radios: "Cette radio" }[cle] + " est déjà dans la liste.";
     if (liste.length >= maximum) return `La liste est pleine : ${maximum} au plus.`;
     const ancien = s.base[cle].find(x => R.identite(x.adresse) === R.identite(adresse));    // retiré, puis remis : avec son nom
-    const x = ancien ? R.copie(ancien) : { adresse, nom: retire?.nom ?? "", brut: retire?.brut ?? null };
+    const x = ancien ? R.copie(ancien) : { adresse, nom: avec?.nom ?? "", brut: avec?.brut ?? null };
     changer(v => v[cle].push(x));
-    annoncer(`« ${nommer(cle, x)} » ajouté à la liste. Pas encore enregistré.`);
+    annoncer(`« ${nommer(cle, x)} » : ajout à la liste. Pas encore enregistré.`);
     return null;
   }
 
   async function retirer(cle, x) {
-    const nom = nommer(cle, x), playlist = cle === "playlists";
+    const nom = nommer(cle, x);
     const oui = await demander({ titre: `Retirer « ${nom} » ?`, oui: "Retirer", danger: true, contenu: el("div", {},
-      el("p", {}, playlist ? "Elle disparaîtra de la liste du lecteur. Un titre en cours ira jusqu'au bout."
-        : "Il disparaîtra de la liste du lecteur. Un épisode en cours ira jusqu'au bout."),
-      !playlist && el("p", {}, "Ses épisodes seront effacés du lecteur après 30 jours, même ceux qui ont un cœur. Remis avant, il revient tel quel."),
-      el("p", { class: "doux" }, "Rien ne change avant « Enregistrer ». Ensuite, « Retirés récemment » permet de ", playlist ? "la" : "le", " remettre pendant 30 jours.")) });
+      el("p", {}, {
+        playlists: "Elle disparaîtra de la liste du lecteur. Un titre en cours ira jusqu'au bout.",
+        podcasts: "Il disparaîtra de la liste du lecteur. Un épisode en cours ira jusqu'au bout.",
+        radios: "Elle disparaîtra de la liste du lecteur. Si elle joue, elle continue jusqu'à son arrêt.",
+      }[cle]),
+      cle === "podcasts" && el("p", {}, "Ses épisodes seront effacés du lecteur après 30 jours, même ceux qui ont un cœur. Remis avant, il revient tel quel."),
+      el("p", { class: "doux" }, "Rien ne change avant « Enregistrer ». Ensuite, « Retirés récemment » permet de ", FEMININ(cle) ? "la" : "le", " remettre pendant 30 jours.")) });
     if (!oui) return;
     s.ouvert = null;
     changer(v => { v[cle] = v[cle].filter(y => y.adresse !== x.adresse); }, "titre-" + cle);
-    annoncer(`« ${nom} » retiré de la liste. Pas encore enregistré.`);
+    annoncer(`« ${nom} » : retrait de la liste. Pas encore enregistré.`);
   }
 
   // Retirés récemment
@@ -494,10 +510,10 @@
     return el("section", { class: "carte", id: "retires" }, el("h2", {}, "Retirés récemment"),
       el("p", { class: "doux" }, `Pendant ${Retires.GARDES} jours. Un podcast remis dans ce délai retrouve ses épisodes et ses cœurs.`),
       liste.length > 0 && el("ul", { class: "liste" }, liste.map(x => {
-        const nom = nommer(x.cle, x), playlist = x.cle === "playlists", e = playlist ? "e" : "", id = `${x.cle}:${x.adresse}`;
+        const nom = nommer(x.cle, x), e = FEMININ(x.cle) ? "e" : "", id = `${x.cle}:${x.adresse}`;
         return el("li", {}, el("div", { class: "ligne" }, el("div", { class: "quoi" }, el("b", {}, nom), el("span", { class: "doux" },
-          `${playlist ? "Playlist" : "Podcast"}, ${x.date ? `retiré${e} le ${jourSimple(x.date)}` : `pas encore enregistré${e}`}`,
-          x.incomplete && ". Son adresse contient un code personnel : ajoute-le de nouveau avec son adresse entière.")),
+          `${{ playlists: "Playlist", podcasts: "Podcast", radios: "Radio" }[x.cle]}, ${x.date ? `retiré${e} le ${jourSimple(x.date)}` : `pas encore enregistré${e}`}`,
+          x.incomplete && ". Son adresse contient un code personnel : il faut l'ajouter de nouveau avec son adresse entière.")),
         !x.incomplete && bouton("Remettre", () => remettre(x), { "aria-label": `Remettre « ${nom} »`, "data-f": "remettre-" + id })));
       })),
       etape === "lecture" ? el("p", { class: "doux", role: "status" }, "Lecture...")
@@ -541,7 +557,7 @@
       dessiner("montrer-" + cle);
     } });
     const x = suivis();
-    return [carteLecteur(x), ...(onglet === "contenu" ? [listePlaylists(x), listePodcasts(x), carteRetires()] : [reglages(x), carteAppareil()])];
+    return [carteLecteur(x), ...(onglet === "contenu" ? [listePlaylists(x), listePodcasts(x), listeRadios(x), carteRetires()] : [reglages(x), carteAppareil()])];
   }
 
   function dessinerBarre() {
@@ -581,19 +597,20 @@
 
   function carteLecteur(suivis) {
     const noms = suivi => Object.keys(suivis).filter(cle => suivis[cle].suivi === suivi).map(cle => R.NOMS_REGLAGES[cle]);
-    const attente = noms("attente"), refuses = noms("refusé"), etat = s.lecteur?.etat;
+    const attente = noms("attente"), refuses = noms("refusé"), anciens = noms("ancien"), etat = s.lecteur?.etat;
     const pastille = (classe, texte) => el("span", { class: "suivi " + classe }, texte);
     return el("section", { class: "carte", id: "suivi", "aria-label": "Suivi du lecteur" },
       el("div", { class: "tete" }, el("h2", {}, "Le lecteur"), refuses.length ? pastille("refuse", "refusé") : attente.length ? pastille("attente", "en attente")
-        : etat && Object.keys(suivis).length ? pastille("recu", "reçu") : null),
+        : anciens.length ? pastille("neutre", "à mettre à jour") : etat && Object.keys(suivis).length ? pastille("recu", "reçu") : null),
       refuses.length > 0 && el("p", {}, "Refusé : " + refuses.join(", ") + ". Le lecteur garde l'ancien réglage."),
       attente.length > 0 && el("p", {}, "En attente : " + attente.join(", ") + "."),
-      !refuses.length && !attente.length && etat && Object.keys(suivis).length > 0 && el("p", {}, "Le lecteur a reçu tous les réglages."),
+      !refuses.length && !attente.length && etat && Object.keys(suivis).length > anciens.length && el("p", {}, `Le lecteur a reçu tous les ${anciens.length ? "autres " : ""}réglages.`),
+      anciens.length > 0 && el("p", {}, "Les radios arriveront quand le lecteur sera mis à jour. En attendant, tout le reste marche comme avant."),
       etat ? el("p", { class: "doux" }, Vues.nouvelles(s.lecteur))
         : el("p", { class: "doux" }, "Le lecteur n'a encore rien envoyé."),
       etat?.veille === true ? el("p", { class: "doux" }, "Il est en veille : il n'envoie rien, et lira les réglages à son réveil.")
         : attente.length > 0 && el("p", { class: "doux" }, "Il répond en 1 à 2 minutes. S'il est éteint, en veille ou sans Internet, il recevra les réglages plus tard."),
-      etat?.spotify?.connecte === false && el("p", {}, "Spotify n'est pas connecté sur le lecteur : seuls les podcasts et les autres fichiers du lecteur marchent."));
+      etat?.spotify?.connecte === false && el("p", {}, "Spotify n'est pas connecté sur le lecteur : seuls les podcasts, les radios et les autres fichiers du lecteur marchent."));
   }
 
   /** Pastille et raison d'un réglage. */
@@ -601,14 +618,16 @@
     if (!R.egal(cle, s.base[cle], s.valeurs[cle])) return [el("span", { class: "suivi attente" }, "pas enregistré"), null];
     const x = suivis[cle];
     if (!x) return [null, null];
-    const [classe, texte] = { "reçu": ["recu", "reçu"], "attente": ["attente", "en attente"], "refusé": ["refuse", "refusé"] }[x.suivi];
+    const [classe, texte] = { "reçu": ["recu", "reçu"], "attente": ["attente", "en attente"], "refusé": ["refuse", "refusé"], "ancien": ["neutre", "à mettre à jour"] }[x.suivi];
     return [el("span", { class: "suivi " + classe }, texte), x.raison ? el("p", { class: "erreur" }, "Le lecteur dit : " + texteCourt(x.raison)) : null];
   }
 
   function rangee(cle, x, i, total) {
-    const id = `${cle}:${x.adresse}`, nom = nommer(cle, x), infos = lu(cle, x), feminin = cle === "playlists", erreur = s.erreurs[id];
+    const id = `${cle}:${x.adresse}`, nom = nommer(cle, x), infos = lu(cle, x), feminin = FEMININ(cle), derniere = cle === "playlists" && total === 1, erreur = s.erreurs[id];
     const neuf = !s.base[cle].some(y => y.adresse === x.adresse);
+    const debit = propose(cle, x)?.debit;
     const detail = neuf ? "Pas encore enregistré" + (feminin ? "e" : "")
+      : cle === "radios" ? debit ? `En direct, ${debit} Mo par heure` : "En direct"
       : infos?.erreur ? (infos.nombre !== null ? pluriel(infos.nombre, feminin ? "titre" : "épisode") + ". " : "") + majuscule(infos.erreur)
         : infos && infos.nombre !== null ? pluriel(infos.nombre, feminin ? "titre" : "épisode") : `Pas encore lu${feminin ? "e" : ""} par le lecteur`;
     const ouvert = s.ouvert === id;
@@ -621,57 +640,77 @@
         dessiner(ouvert ? "ouvrir-" + id : "nom-" + id);
       }, { class: "carre", "aria-expanded": String(ouvert), "aria-label": `Renommer ou retirer « ${nom} »`, "data-f": "ouvrir-" + id })),
     ouvert && el("div", { class: "modifier" }, el("label", { for: "champ-nom" }, "Nom affiché sur le lecteur"),
-      el("input", { type: "text", id: "champ-nom", value: x.nom, placeholder: infos?.nom || "Nom d'origine", "data-f": "nom-" + id, autocomplete: "off", "aria-invalid": erreur ? "true" : null,
+      el("input", { type: "text", id: "champ-nom", value: x.nom, placeholder: cle === "radios" ? "Nom de la radio" : infos?.nom || "Nom d'origine", "data-f": "nom-" + id, autocomplete: "off", "aria-invalid": erreur ? "true" : null,
         oninput: e => {
           s.valeurs[cle].find(y => y.adresse === x.adresse).nom = e.target.value;
           noter();
         } }),
-      el("p", { class: "doux" }, feminin ? "Vide : son nom de Spotify." : "Vide : le nom donné par le podcast."),
+      el("p", { class: "doux" }, { playlists: "Vide : son nom de Spotify.", podcasts: "Vide : le nom donné par le podcast.", radios: "Ce nom est obligatoire." }[cle]),
       erreur && el("p", { class: "erreur", role: "alert" }, erreur),
-      feminin && total === 1 && el("p", { class: "doux" }, "La dernière playlist ne peut pas être retirée."),
-      el("div", { class: "actions" }, bouton("Retirer...", () => retirer(cle, x), { class: "danger", disabled: feminin && total === 1, "data-f": "retirer-" + id }),
+      derniere && el("p", { class: "doux" }, "La dernière playlist ne peut pas être retirée."),
+      el("div", { class: "actions" }, bouton("Retirer...", () => retirer(cle, x), { class: "danger", disabled: derniere, "data-f": "retirer-" + id }),
         bouton("Terminé", () => {
           s.ouvert = null;
           dessiner("ouvrir-" + id);
         }))));
   }
 
-  function champAjout(cle, champ, titre, exemple, aide) {
-    return el("div", {}, el("label", { for: champ }, titre),
-      el("input", { type: "text", id: champ, value: s.saisies[champ] || "", placeholder: exemple, "data-f": champ, autocomplete: "off", autocapitalize: "none", spellcheck: "false", inputmode: "url",
-        "aria-invalid": s.erreurs[champ] ? "true" : null,
+  /** valider : l'action de la touche Entrée. */
+  function champ(id, titre, exemple, valider, attributs) {
+    return [el("label", { for: id }, titre),
+      el("input", { type: "text", id, value: s.saisies[id] || "", placeholder: exemple, "data-f": id, autocomplete: "off", ...attributs,
+        "aria-invalid": s.erreurs[id] ? "true" : null,
         oninput: e => {
-          s.saisies[champ] = e.target.value;
+          s.saisies[id] = e.target.value;
           noter();
         },
-        onkeydown: e => { if (e.key === "Enter") ajouter(cle, champ); } }),
-      s.erreurs[champ] && el("p", { class: "erreur", role: "alert" }, s.erreurs[champ]),
-      el("p", { class: "doux" }, aide), el("div", { class: "actions" }, bouton("Ajouter", () => ajouter(cle, champ), { "data-f": "ajouter-" + champ })));
+        onkeydown: e => { if (e.key === "Enter") valider(); } }),
+      s.erreurs[id] && el("p", { class: "erreur", role: "alert" }, s.erreurs[id])];
+  }
+
+  const ADRESSE = { autocapitalize: "none", spellcheck: "false", inputmode: "url" };
+
+  function champAjout(cle, id, titre, exemple, aide, ...suite) {
+    return el("div", {}, champ(id, titre, exemple, () => ajouter(cle, id), ADRESSE), el("p", { class: "doux" }, aide), ...suite, el("div", { class: "actions" }, bouton("Ajouter", () => ajouter(cle, id), { "data-f": "ajouter-" + id })));
   }
 
   function liste(cle, suivis, ...suite) {
     const [pastille, raison] = suivi(cle, suivis), elements = s.valeurs[cle];
     const inconnue = s.vues.sources[cle] === "départ" && (cle === "playlists" || !s.lecteur);
     return el("section", { class: "carte" }, el("div", { class: "tete" }, el("h2", { tabindex: "-1", "data-f": "titre-" + cle }, R.NOMS_REGLAGES[cle]), pastille), raison,
+      cle === "radios" && el("p", { class: "doux" }, "Une radio demande Internet : " + RADIOS_PROPOSEES.map(p => `« ${p.nom} » utilise ${p.debit} Mo par heure`).join(", ") + "."),
+      cle === "radios" && R.sansRadios(s.lecteur?.etat) && el("p", {}, "Le lecteur doit être mis à jour pour jouer une radio. Une radio ajoutée ici arrivera avec la mise à jour."),
       s.erreurs[cle] && el("p", { class: "erreur", role: "alert" }, s.erreurs[cle]),
       inconnue && el("p", { class: "avis" }, `Le site ne connaît pas encore les ${cle} du lecteur. Ta liste remplacera la sienne.`),
-      elements.length ? el("ul", { class: "liste" }, elements.map((x, i) => rangee(cle, x, i, elements.length))) : el("p", { class: "doux" }, cle === "playlists" ? "Aucune playlist." : "Aucun podcast."),
+      elements.length ? el("ul", { class: "liste" }, elements.map((x, i) => rangee(cle, x, i, elements.length))) : el("p", { class: "doux" }, { playlists: "Aucune playlist.", podcasts: "Aucun podcast.", radios: "Aucune radio." }[cle]),
       ...suite);
   }
 
   const listePlaylists = suivis => liste("playlists", suivis,
     champAjout("playlists", "lien", "Ajouter une playlist", "Lien de partage Spotify", "Dans Spotify, sur la playlist : Partager, puis Copier le lien. Colle-le ici."));
 
+  const boutonPropose = (cle, p) => bouton("Ajouter", () => {
+    const erreur = nouveau(cle, p.adresse, cle === "radios" ? { nom: p.nom } : null);
+    if (erreur) s.message = { texte: erreur, grave: true };
+    dessiner("titre-" + cle);
+  }, { "aria-label": `Ajouter « ${p.nom} »`, "data-f": "propose-" + p.nom });
+
   function listePodcasts(suivis) {
     return liste("podcasts", suivis, el("h3", {}, "Podcasts proposés"), el("ul", { class: "liste" }, PODCASTS_PROPOSES.map(p => {
-      const deja = s.valeurs.podcasts.some(x => propose(x) === p);
+      const deja = s.valeurs.podcasts.some(x => propose("podcasts", x) === p);
       return el("li", {}, el("div", { class: "ligne" }, el("div", { class: "quoi" }, el("b", {}, p.nom), el("span", { class: "doux" }, p.texte)),
-        deja ? el("span", { class: "doux" }, "Déjà ajouté") : bouton("Ajouter", () => {
-          const erreur = nouveau("podcasts", p.adresse);
-          if (erreur) s.message = { texte: erreur, grave: true };
-          dessiner("titre-podcasts");
-        }, { "aria-label": `Ajouter « ${p.nom} »`, "data-f": "propose-" + p.nom })));
+        deja ? el("span", { class: "doux" }, "Déjà ajouté") : boutonPropose("podcasts", p)));
     })), champAjout("podcasts", "rss", "Ajouter un autre podcast", "Adresse RSS : https://...", "L'adresse RSS se trouve souvent sur la page du podcast."));
+  }
+
+  /** Une radio proposée s'ajoute en un geste. Ajoutée, elle n'est plus proposée. */
+  function listeRadios(suivis) {
+    const libres = RADIOS_PROPOSEES.filter(p => !s.valeurs.radios.some(x => propose("radios", x) === p));
+    return liste("radios", suivis, libres.length > 0 && el("h3", {}, libres.length > 1 ? "Radios proposées" : "Radio proposée"),
+      libres.length > 0 && el("ul", { class: "liste" }, libres.map(p => el("li", {}, el("div", { class: "ligne" },
+        el("div", { class: "quoi" }, el("b", {}, p.nom), el("span", { class: "doux" }, p.texte)), boutonPropose("radios", p))))),
+      champAjout("radios", "radio", "Ajouter une autre radio", "Adresse du direct : https://...", "L'adresse du son (MP3 ou AAC), pas celle de la page de la radio.",
+        champ("radio-nom", "Son nom", "Nom affiché sur le lecteur", () => ajouter("radios", "radio"))));
   }
 
   const NOMBRES = [

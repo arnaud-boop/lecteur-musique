@@ -6,7 +6,8 @@
 // controler() fait les mêmes contrôles que lecteur/reglages.py, avec les mêmes raisons. La liste
 // outils/cas_reglages.json sert aux essais des deux.
 globalThis.Regles = (() => {
-  const NOM_MAX = 60, PLAYLISTS_MAX = 50, PODCASTS_MAX = 30, FLUX_MAX = 1000, REFUS_MAX = 15;
+  const NOM_MAX = 60, FLUX_MAX = 1000, REFUS_MAX = 15;
+  const MAXIMUMS = { playlists: 50, podcasts: 30, radios: 10 };
   const FORME_PLAYLIST = /^spotify:playlist:[A-Za-z0-9]{22}$/;
   const FORME_FLUX = /^https:\/\/[a-z0-9_-]+(\.[a-z0-9_-]+)+(:[0-9]{1,5})?([/?#][!-~]*)?$/i;
   const FORME_HTTP = /^http:\/\/[!-~]*$/i;
@@ -28,12 +29,12 @@ globalThis.Regles = (() => {
     "veille_sans_musique": 30,
     "veille_avec_musique": 120
   };
-  const LISTES = ["playlists", "podcasts"];
+  const LISTES = ["playlists", "podcasts", "radios"];
   // Ce que le site montre et peut changer (attente_podcasts est gardé, mais pas montré)
   const VUS = [...LISTES, ...Object.keys(DEPART)];
-  const ADRESSE = { playlists: "adresse", podcasts: "flux" };     // le mot utilisé dans reglages.json
+  const ADRESSE = { playlists: "adresse", podcasts: "flux", radios: "adresse" };     // le mot utilisé dans reglages.json
   const NOMS_REGLAGES = {
-    playlists: "Playlists", podcasts: "Podcasts", volume_max: "Volume maximum", volume: "Volume de départ",
+    playlists: "Playlists", podcasts: "Podcasts", radios: "Radios", volume_max: "Volume maximum", volume: "Volume de départ",
     episodes_par_podcast: "Épisodes gardés par podcast", veille_sans_musique: "Veille sans musique",
     veille_avec_musique: "Veille avec musique",
   };
@@ -73,7 +74,7 @@ globalThis.Regles = (() => {
 
   function lirePlaylists(valeur, signaler) {
     const vues = new Map();
-    liste(valeur, PLAYLISTS_MAX).forEach((playlist, i) => {
+    liste(valeur, MAXIMUMS.playlists).forEach((playlist, i) => {
       const objet = estObjet(playlist), adresse = objet ? playlist.adresse : playlist;
       if (typeof adresse !== "string" || !FORME_PLAYLIST.test(adresse))
         throw new Faux(`adresse n° ${i + 1} : la forme attendue est spotify:playlist: suivi de 22 lettres et chiffres`);
@@ -92,31 +93,48 @@ globalThis.Regles = (() => {
     return [...vues.values()];
   }
 
-  function lireFlux(adresse, i) {
+  /** quoi : « podcast n° 1 » ; illisible : la raison donnée pour une adresse illisible. */
+  function lireHttps(adresse, quoi, illisible) {
     if (typeof adresse === "string" && FORME_HTTP.test(adresse))
-      throw new Faux(`podcast n° ${i} : une adresse https:// est attendue`);
+      throw new Faux(`${quoi} : une adresse https:// est attendue`);
     if (typeof adresse !== "string" || adresse.length > FLUX_MAX || !FORME_FLUX.test(adresse))
-      throw new Faux(`podcast n° ${i} : adresse de flux illisible`);
+      throw new Faux(`${quoi} : ${illisible}`);
     return adresse;
+  }
+
+  function nomDe(element, quoi) {
+    try {
+      return lireNom(element.nom);
+    } catch (e) {
+      throw e instanceof Faux ? new Faux(`${quoi} : ${e.message}`) : e;
+    }
   }
 
   function lirePodcasts(valeur, signaler) {
     const vus = new Map();
-    liste(valeur, PODCASTS_MAX).forEach((podcast, k) => {
-      const i = k + 1, objet = estObjet(podcast), flux = lireFlux(objet ? podcast.flux : podcast, i);
-      let nom = null;
-      if (objet) {
-        try {
-          nom = lireNom(podcast.nom);
-        } catch (e) {
-          throw e instanceof Faux ? new Faux(`podcast n° ${i} : ${e.message}`) : e;
-        }
-        motsInconnus(podcast, ["flux", "nom"], signaler, `podcast n° ${i}`);
-      }
+    liste(valeur, MAXIMUMS.podcasts).forEach((podcast, i) => {
+      const quoi = `podcast n° ${i + 1}`, objet = estObjet(podcast);
+      const flux = lireHttps(objet ? podcast.flux : podcast, quoi, "adresse de flux illisible"), nom = objet ? nomDe(podcast, quoi) : null;
+      if (objet) motsInconnus(podcast, ["flux", "nom"], signaler, quoi);
       if (!vus.has(flux)) vus.set(flux, nom ? { flux, nom } : flux);
     });
     return [...vus.values()];
   }
+
+  /** Le nom est obligatoire : un direct ne donne pas le sien. */
+  function lireRadios(valeur, signaler) {
+    const vues = new Map();
+    liste(valeur, MAXIMUMS.radios).forEach((radio, i) => {
+      const quoi = `radio n° ${i + 1}`;
+      if (!estObjet(radio)) throw new Faux(`${quoi} : une adresse et un nom sont attendus`);
+      const adresse = lireHttps(radio.adresse, quoi, "adresse illisible"), nom = nomDe(radio, quoi);
+      if (!nom) throw new Faux(`${quoi} : un nom est attendu`);
+      motsInconnus(radio, ["adresse", "nom"], signaler, quoi);
+      if (!vues.has(adresse)) vues.set(adresse, { adresse, nom });
+    });
+    return [...vues.values()];
+  }
+  const LIRE = { playlists: lirePlaylists, podcasts: lirePodcasts, radios: lireRadios };
 
   /** Renvoie { bons, refuses } ; refuses : [{ reglage, raison }]. */
   function controler(donnees) {
@@ -133,8 +151,7 @@ globalThis.Regles = (() => {
       }
       const signaler = raison => refuses.push({ reglage: cle, raison });
       try {
-        bons[cle] = cle === "playlists" ? lirePlaylists(valeur, signaler)
-          : cle === "podcasts" ? lirePodcasts(valeur, signaler) : nombre(valeur, NOMBRES[cle]);
+        bons[cle] = LISTES.includes(cle) ? LIRE[cle](valeur, signaler) : nombre(valeur, NOMBRES[cle]);
       } catch (e) {
         if (!(e instanceof Faux)) throw e;
         signaler(e.message);
@@ -173,22 +190,49 @@ globalThis.Regles = (() => {
     return { erreur: "Ce n'est pas un lien de playlist Spotify. Dans Spotify : Partager, puis Copier le lien." };
   }
 
+  /** Une adresse collée sans début ou en http -> [adresse en https, note pour le parent ou null]. */
+  function enHttps(t) {
+    if (/^http:\/\//i.test(t)) return [t.replace(/^http/i, "https"), "L'adresse commençait par http : le lecteur demande https, je l'ai changée."];
+    return [!/^[a-z][a-z0-9+.-]*:/i.test(t) && /^[a-z0-9-]+(\.[a-z0-9-]+)+\//i.test(t) ? "https://" + t : t, null];
+  }
+
   /** Une adresse RSS -> { adresse, note } ou { erreur }. */
   function adressePodcast(texte) {
-    let t = String(texte).trim(), note = null;
+    let t = String(texte).trim(), note;
     if (!t) return { erreur: "Colle d'abord l'adresse RSS du podcast." };
     if (/^(?:https?:\/\/)?(?:[a-z0-9-]+\.)*(?:podcasts\.apple\.com|spotify\.com|spotify\.link|deezer\.com|radiofrance\.fr|youtube\.com|youtu\.be)(?:\/|$)/i.test(t))
       return { erreur: "C'est la page du podcast, pas son adresse RSS. Le lecteur a besoin de l'adresse RSS." };
-    const avant = t;
-    t = t.replace(/^(?:feed|podcast|pcast|itpc|rss):(?:\/\/)?(?=https?:\/\/)/i, "").replace(/^(?:feed|podcast|pcast|itpc|rss|http):\/\//i, "https://");
-    if (!/^[a-z][a-z0-9+.-]*:/i.test(t) && /^[a-z0-9-]+(\.[a-z0-9-]+)+\//i.test(t)) t = "https://" + t;
-    if (/^http:/i.test(avant) && t !== avant) note = "L'adresse commençait par http : le lecteur demande https, je l'ai changée.";
+    [t, note] = enHttps(t.replace(/^(?:feed|podcast|pcast|itpc|rss):(?:\/\/)?(?=https?:\/\/)/i, "").replace(/^(?:feed|podcast|pcast|itpc|rss):\/\//i, "https://"));
     if (controler({ podcasts: [t] }).refuses.length)
       return { erreur: "Ce n'est pas une adresse RSS. Elle commence par https:// et ne contient pas d'espace." };
     return { adresse: t, note };
   }
 
-  /** Ce qui identifie un podcast (comme cle_flux dans lecteur/podcasts.py) ou une playlist. */
+  /** L'adresse d'un direct -> { adresse, note } ou { erreur }. */
+  function adresseRadio(texte) {
+    const colle = String(texte).trim();
+    if (!colle) return { erreur: "Colle d'abord l'adresse du direct." };
+    if (/^(?:https?:\/\/)?(?:(?:www|open|m)\.)?(?:radiofrance\.fr|spotify\.com|deezer\.com|youtube\.com|youtu\.be|tunein\.com|radio\.garden)(?:\/|$)/i.test(colle))
+      return { erreur: "C'est la page de la radio, pas l'adresse du son." };
+    const fin = /\.([a-z0-9]+)$/i.exec(colle.split(/[?#]/)[0])?.[1].toLowerCase();
+    if (["m3u", "m3u8", "pls", "xspf"].includes(fin)) return { erreur: `C'est une liste (.${fin}), pas l'adresse du son : le lecteur ne la lit pas.` };
+    if (["xml", "rss"].includes(fin)) return { erreur: "C'est l'adresse d'un podcast. Ajoute-la plus haut, dans Podcasts." };
+    const [adresse, note] = enHttps(colle);
+    if (controler({ radios: [{ adresse, nom: "x" }] }).refuses.length)
+      return { erreur: "Ce n'est pas l'adresse d'un direct. Elle commence par https:// et ne contient pas d'espace." };
+    return { adresse, note };
+  }
+
+  /** Ce qui empêche d'utiliser ce nom, ou null. */
+  function erreurNom(cle, nom) {
+    try {
+      return lireNom(nom) || cle !== "radios" ? null : "Il faut un nom : un direct ne donne pas le sien.";
+    } catch {
+      return [...nom].length > NOM_MAX ? `Ce nom est trop long : ${NOM_MAX} caractères au plus.` : "Ce nom contient un caractère que le lecteur ne peut pas afficher.";
+    }
+  }
+
+  /** Ce qui identifie un podcast ou une radio (comme cle_flux dans lecteur/podcasts.py) ou une playlist. */
   const identite = adresse => String(adresse).replace(/^https?:\/\//i, "");
   /** La même chose sans ce qui suit « ? » : l'état du lecteur ne le donne pas. */
   const identiteCourte = adresse => identite(adresse).split("?")[0];
@@ -218,21 +262,24 @@ globalThis.Regles = (() => {
       sources[cle] = dansFichier ? "fichier" : Object.hasOwn(duLecteur, cle) ? "lecteur" : "départ";
       if (LISTES.includes(cle))
         valeurs[cle] = dansFichier ? elements(cle, lu.bons[cle], donnees[cle])
-          : cle === "podcasts" && estObjet(appliques) ? caches(elements(cle, duLecteur[cle] || [], null), appliques.podcasts)
-            : elements(cle, duLecteur[cle] || [], null);
+          : caches(cle, elements(cle, duLecteur[cle] || [], null), estObjet(appliques) ? appliques[cle] : null);
       else valeurs[cle] = dansFichier ? lu.bons[cle] : Object.hasOwn(duLecteur, cle) ? duLecteur[cle] : DEPART[cle];
     }
     return { valeurs, sources, refuses: lu.refuses };
   }
 
-  // L'état écrit « ?… » à la fin d'une adresse de podcast qui contient un code personnel.
+  // L'état écrit « ?… » à la fin d'une adresse de podcast ou de radio qui contient un code personnel.
   const POINTS = "?…";
   function sansPoints(appliques) {
-    const court = p => estObjet(p) ? { ...p, flux: court(p.flux) } : typeof p === "string" && p.endsWith(POINTS) ? p.slice(0, -POINTS.length) : p;
-    return Array.isArray(appliques.podcasts) ? { ...appliques, podcasts: appliques.podcasts.map(court) } : appliques;
+    const resultat = { ...appliques };
+    for (const cle of LISTES) {
+      const mot = ADRESSE[cle], court = p => estObjet(p) ? { ...p, [mot]: court(p[mot]) } : typeof p === "string" && p.endsWith(POINTS) ? p.slice(0, -POINTS.length) : p;
+      if (Array.isArray(appliques[cle])) resultat[cle] = appliques[cle].map(court);
+    }
+    return resultat;
   }
-  function caches(liste, podcasts) {
-    const avecCode = new Set((Array.isArray(podcasts) ? podcasts : []).map(p => estObjet(p) ? p.flux : p)
+  function caches(cle, liste, appliques) {
+    const avecCode = new Set((Array.isArray(appliques) ? appliques : []).map(p => estObjet(p) ? p[ADRESSE[cle]] : p)
       .filter(f => typeof f === "string" && f.endsWith(POINTS)).map(identiteCourte));
     return liste.map(x => avecCode.has(identiteCourte(x.adresse)) ? { ...x, incomplete: true } : x);
   }
@@ -250,17 +297,12 @@ globalThis.Regles = (() => {
     for (const cle of changes(base, valeurs)) {
       if (LISTES.includes(cle)) {
         for (const x of valeurs[cle]) {
-          if (x.incomplete) resultat[`${cle}:${x.adresse}`] = "Son adresse contient un code personnel, caché ici. Retire ce podcast, puis ajoute-le avec son adresse entière.";
-          try {
-            lireNom(x.nom);
-          } catch {
-            resultat[`${cle}:${x.adresse}`] = [...x.nom].length > NOM_MAX ? `Ce nom est trop long : ${NOM_MAX} caractères au plus.`
-              : "Ce nom contient un caractère que le lecteur ne peut pas afficher.";
-          }
+          const erreur = erreurNom(cle, x.nom) || x.incomplete && "Son adresse contient un code personnel, caché ici. "
+            + (cle === "radios" ? "Retire cette radio, puis ajoute-la avec son adresse entière." : "Retire ce podcast, puis ajoute-le avec son adresse entière.");
+          if (erreur) resultat[`${cle}:${x.adresse}`] = erreur;
         }
         if (cle === "playlists" && !valeurs[cle].length) resultat[cle] = "Il faut garder au moins une playlist.";
-        const maximum = cle === "playlists" ? PLAYLISTS_MAX : PODCASTS_MAX;
-        if (valeurs[cle].length > maximum) resultat[cle] = `${maximum} au plus.`;
+        if (valeurs[cle].length > MAXIMUMS[cle]) resultat[cle] = `${MAXIMUMS[cle]} au plus.`;
       } else {
         const [minimum, maximum] = NOMBRES[cle];
         if (!Number.isInteger(valeurs[cle]) || valeurs[cle] < minimum || valeurs[cle] > maximum)
@@ -355,7 +397,7 @@ globalThis.Regles = (() => {
       const m = !egal(cle, base[cle], moi[cle]), a = !egal(cle, base[cle], autre[cle]);
       if (m && a && !egal(cle, moi[cle], autre[cle])) {
         const deux = LISTES.includes(cle) ? reunir(base[cle], moi[cle], autre[cle]) : null;
-        const possible = deux && deux.length <= (cle === "playlists" ? PLAYLISTS_MAX : PODCASTS_MAX) && (deux.length || cle === "podcasts");
+        const possible = deux && deux.length <= MAXIMUMS[cle] && (deux.length || cle !== "playlists");
         choix.push({ cle, moi: LISTES.includes(cle) ? reprendreBruts(moi[cle], autre[cle]) : moi[cle], autre: autre[cle], deux: possible ? deux : null });
       }
       else if (m) valeurs[cle] = LISTES.includes(cle) ? reprendreBruts(moi[cle], autre[cle]) : moi[cle];
@@ -373,12 +415,12 @@ globalThis.Regles = (() => {
   /** Ce qui a changé entre deux valeurs d'un réglage, en phrases courtes. nommer(cle, élément) -> texte. */
   function decrire(cle, avant, apres, nommer) {
     if (!LISTES.includes(cle)) return [`${NOMS_REGLAGES[cle]} : ${avant} devient ${apres}`];
-    const phrases = [], index = l => new Map(l.map(x => [identite(x.adresse), x])), a = index(avant), b = index(apres);
-    for (const [k, x] of b) if (!a.has(k)) phrases.push(`« ${nommer(cle, x)} » ajouté${cle === "playlists" ? "e" : ""}`);
-    for (const [k, x] of a) if (!b.has(k)) phrases.push(`« ${nommer(cle, x)} » retiré${cle === "playlists" ? "e" : ""}`);
+    const e = cle === "podcasts" ? "" : "e", phrases = [], index = l => new Map(l.map(x => [identite(x.adresse), x])), a = index(avant), b = index(apres);
+    for (const [k, x] of b) if (!a.has(k)) phrases.push(`« ${nommer(cle, x)} » ajouté${e}`);
+    for (const [k, x] of a) if (!b.has(k)) phrases.push(`« ${nommer(cle, x)} » retiré${e}`);
     for (const [k, x] of b)
       if (a.has(k) && a.get(k).nom !== x.nom)
-        phrases.push(x.nom ? `« ${nommer(cle, a.get(k))} » devient « ${x.nom} »` : `« ${a.get(k).nom} » reprend son nom d'origine`);
+        phrases.push(x.nom ? `« ${nommer(cle, a.get(k))} » devient « ${x.nom} »` : `« ${a.get(k).nom} » ${cle === "radios" ? "n'a plus de nom" : "reprend son nom d'origine"}`);
     const communs = (l, autre) => [...l.keys()].filter(k => autre.has(k)).join("\n");
     if (communs(a, b) !== communs(b, a)) phrases.push(`ordre des ${cle} changé`);
     return phrases;
@@ -386,11 +428,15 @@ globalThis.Regles = (() => {
 
   // Reçu ou non
 
-  const reglageCourt = (cle, v) => cle === "podcasts" ? JSON.stringify(v.map(p => estObjet(p) ? [identiteCourte(p.flux), p.nom] : [identiteCourte(p)]))
-    : JSON.stringify(v);
+  const reglageCourt = (cle, v) => cle === "podcasts" || cle === "radios"
+    ? JSON.stringify(v.map(p => estObjet(p) ? [identiteCourte(p[ADRESSE[cle]]), p.nom] : [identiteCourte(p)])) : JSON.stringify(v);
+
+  /** Une ancienne version du lecteur ne connaît pas les radios : son état donne tous les réglages qu'elle connaît. */
+  const sansRadios = etat => estObjet(etat?.reglages?.appliques) && Object.keys(etat.reglages.appliques).length > 0 && !Object.hasOwn(etat.reglages.appliques, "radios");
 
   /**
-   * Pour chaque réglage du fichier : { cle: { suivi: « reçu », « attente » ou « refusé », raison } }.
+   * Pour chaque réglage du fichier : { cle: { suivi: « reçu », « attente », « refusé » ou « ancien », raison } }.
+   * « ancien » : le lecteur doit être mis à jour pour connaître ce réglage. Il garde les autres.
    * sha : la version du fichier dans le dépôt ; etat : l'état du lecteur, ou null.
    */
   function suivre(donnees, sha, etat) {
@@ -406,6 +452,10 @@ globalThis.Regles = (() => {
         resultat[cle] = { suivi: "refusé", raison: String(raison) };
         continue;
       }
+      if (cle === "radios" && sansRadios(etat)) {
+        resultat[cle] = { suivi: "ancien", raison: null };
+        continue;
+      }
       const applique = estObjet(du?.appliques) ? du.appliques[cle] : undefined;
       let recu = false;
       try {
@@ -418,8 +468,8 @@ globalThis.Regles = (() => {
   }
 
   return {
-    NOM_MAX, PLAYLISTS_MAX, PODCASTS_MAX, NOMBRES, DEPART, LISTES, VUS, NOMS_REGLAGES,
-    controler, lienSpotify, adressePodcast, identite, identiteCourte, valeursDe, changes, erreurs, ecrire, reunir, comparer,
+    NOM_MAX, MAXIMUMS, NOMBRES, DEPART, LISTES, ADRESSE, VUS, NOMS_REGLAGES,
+    controler, lienSpotify, adressePodcast, adresseRadio, erreurNom, sansRadios, identite, identiteCourte, valeursDe, changes, erreurs, ecrire, reunir, comparer,
     decrire, suivre, copie, egal, estObjet, reprendreBruts,
   };
 })();

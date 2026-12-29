@@ -7,7 +7,7 @@
 // Usage : node outils/essai_site.mjs   (Node 22 ou plus récent, Google Chrome, environ 30 s)
 // Options : --images dossier (captures d'écran), --seul groupe
 // --serveur : pas d'essai, seulement le site et le faux GitHub, pour essayer à la main avec la fausse clé affichée
-import { execFileSync, spawn } from "node:child_process";
+import { execFile, execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
@@ -24,13 +24,15 @@ const IMAGES = option("--images"), SEUL = option("--seul");
 const CLE = "github_pat_" + "FAUSSE0CLE".repeat(8), DEPOT = "compte-essai/depot-essai";
 const [P1, P2, P3, P4] = [..."ABCD"].map(x => "spotify:playlist:" + x.repeat(22));
 const F1 = "https://exemple.test/un.xml", F2 = "https://exemple.test/deux.xml";
+const RADIO = { adresse: "https://exemple.test/direct.mp3", nom: "Radio essai" };
+const ANCIEN = "6bad428";          // le dernier lecteur sans radios
 const attendre = ms => new Promise(r => setTimeout(r, ms));
 const sha = texte => {
   const o = Buffer.from(texte);
   return createHash("sha1").update(`blob ${o.length}\0`).update(o).digest("hex");
 };
 
-for (const f of ["podcasts.js", "regles.js", "outils.js", "etat.js", "retires.js"]) (0, eval)(readFileSync(join(SITE, f), "utf8"));
+for (const f of ["podcasts.js", "radios.js", "regles.js", "outils.js", "etat.js", "retires.js"]) (0, eval)(readFileSync(join(SITE, f), "utf8"));
 const R = globalThis.Regles, E = globalThis.Etat;
 
 // Résultats
@@ -72,7 +74,7 @@ class FauxGitHub {
   /** L'état du lecteur, comme s'il avait lu et accepté le fichier en cours. */
   deposer({ appareil = "simulateur", recu = true, appliques, refuses = [], version, date = new Date().toISOString(), veille = false, contenu = {}, depuis = 0, ...plus } = {}) {
     const texte = this.branches.main["reglages.json"] ?? "{}";
-    const lus = appliques || (recu ? { volume: 30, volume_max: 100, episodes_par_podcast: 20, veille_sans_musique: 30, veille_avec_musique: 120, podcasts: [], ...R.controler(JSON.parse(texte)).bons } : {});
+    const lus = appliques || (recu ? { volume: 30, volume_max: 100, episodes_par_podcast: 20, veille_sans_musique: 30, veille_avec_musique: 120, podcasts: [], radios: [], ...R.controler(JSON.parse(texte)).bons } : {});
     this.noter("etat", `etat-${appareil}.json`, JSON.stringify({ date, format: 1, appareil, veille,
       reglages: { appliques: lus, refuses, version: version ?? sha(texte) }, contenu: { playlists: [], podcasts: [], ...contenu }, ...plus }), depuis);
   }
@@ -259,13 +261,19 @@ class Page {
     if (r.exceptionDetails) throw new Error(r.exceptionDetails.exception?.description || "erreur dans la page");
     return r.result.value;
   }
+  /** Le texte de la page. Un élément mal construit s'y voit : « [object ...] », « undefined ». */
+  async texte() {
+    const texte = (await this.js("A.texte()")).replace(/\s+/g, " "), faute = /.{0,40}(?:\[object |\bundefined\b|\bNaN\b).{0,20}/.exec(texte)?.[0];
+    if (faute && !this.erreurs.includes(faute)) this.erreurs.push(faute);
+    return texte;
+  }
   async voir(texte, delai = 6000) {
-    const vu = await jusqua(async () => (await this.js("A.texte()")).replace(/\s+/g, " ").includes(texte), delai);
-    if (!vu) throw new Error(`« ${texte} » n'apparaît pas. Page : ${(await this.js("A.texte()")).replace(/\s+/g, " ").slice(0, 700)}`);
+    const vu = await jusqua(async () => (await this.texte()).includes(texte), delai);
+    if (!vu) throw new Error(`« ${texte} » n'apparaît pas. Page : ${(await this.texte()).slice(0, 700)}`);
     return true;
   }
   async contient(texte) {
-    return (await this.js("A.texte()")).replace(/\s+/g, " ").includes(texte);
+    return (await this.texte()).includes(texte);
   }
   async clic(texte) {
     if (!await jusqua(() => this.js(`A.clic(${JSON.stringify(texte)})`), 4000)) throw new Error(`Bouton « ${texte} » absent ou gris`);
@@ -289,8 +297,14 @@ class Page {
     await this.clic("Enregistrer");
     if (attendu) await this.voir(attendu);
   }
-  async image(nom) {
+  /** carte : le titre d'une carte, pour une image de cette carte seule. */
+  async image(nom, carte = null) {
     if (!IMAGES) return;
+    if (carte) {
+      const clip = await this.js(`(r => ({ x: 0, y: r.top + scrollY - 12, width: innerWidth, height: r.height + 24, scale: 2 }))([...document.querySelectorAll("section.carte")].find(x => x.querySelector("h2").textContent === ${JSON.stringify(carte)}).getBoundingClientRect())`);
+      writeFileSync(join(IMAGES, nom + ".png"), Buffer.from((await this.envoyer("Page.captureScreenshot", { captureBeyondViewport: true, clip })).data, "base64"));
+      return;
+    }
     const h = await this.js("Math.ceil(document.documentElement.scrollHeight)");
     const dialogue = await this.js("Boolean(document.querySelector('dialog'))");
     const { data } = await this.envoyer("Page.captureScreenshot", dialogue ? {} : { captureBeyondViewport: true, clip: { x: 0, y: 0, width: await this.js("innerWidth"), height: Math.min(h, 3000), scale: 1 } });
@@ -327,13 +341,15 @@ const GROUPES = {
       /default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src https:\/\/api\.github\.com; manifest-src 'self'; base-uri 'none'; form-action 'none'; require-trusted-types-for 'script'/.test(html) && /noindex, nofollow/.test(html));
     const code = Object.values(textes).join("\n");
     g.verifier("Jamais de HTML écrit depuis le code", !/innerHTML|outerHTML|insertAdjacentHTML|document\.write|\beval\(|new Function|srcdoc/.test(code));
-    const ailleurs = [...new Set([...code.matchAll(/https?:\/\/([a-z0-9.-]+\.[a-z]+)/gi)].map(m => m[1]))].filter(x => !["api.github.com", "open.spotify.com", "radiofrance-podcast.net", "www.w3.org"].includes(x));
+    const ailleurs = [...new Set([...code.matchAll(/https?:\/\/([a-z0-9.-]+\.[a-z]+)/gi)].map(m => m[1]))].filter(x => !["api.github.com", "open.spotify.com", "radiofrance-podcast.net", "icecast.radiofrance.fr", "www.w3.org"].includes(x));
     g.verifier("Aucune adresse d'un autre site", !ailleurs.length, ailleurs.join());
     const depots = [...code.matchAll(/(?:repos|github\.com)\/([\w.-]+\/[\w.-]+)|["'`]([\w-]+\/[\w.-]+)["'`]|\b(lecteur-musique-\w+)/g)]
       .map(m => m[1] || m[2] || m[3]).filter(x => x !== "compte/nom-du-depot" && !/^(application|text|image)\//.test(x));
     g.verifier("Aucune clé, ni adresse de dépôt GitHub, dans les fichiers (seulement l'exemple compte/nom-du-depot)", !/github_pat_[A-Za-z0-9]{5}/.test(code) && !depots.length, depots.join());
     g.verifier("Podcasts proposés : quatre adresses acceptées par le lecteur, une ligne de texte chacun", globalThis.PODCASTS_PROPOSES.length === 4
       && globalThis.PODCASTS_PROPOSES.every(p => !R.controler({ podcasts: [p.adresse, ...p.autres] }).refuses.length && p.texte && p.texte.length < 80));
+    g.verifier("Radio proposée : Mon petit France Inter, trois adresses acceptées par le lecteur, avec son débit", globalThis.RADIOS_PROPOSEES.length === 1
+      && globalThis.RADIOS_PROPOSEES.every(p => !R.controler({ radios: [p.adresse, ...p.autres].map(adresse => ({ adresse, nom: p.nom })) }).refuses.length && p.texte.length < 80 && p.debit === 43 && p.autres.length === 2));
     g.verifier("GitHub Pages sert les fichiers tels quels (.nojekyll)", noms.includes(".nojekyll"));
   },
 
@@ -364,6 +380,25 @@ const GROUPES = {
     g.verifier("Adresse RSS : http, feed et sans début deviennent https", flux.every(([a, b]) => R.adressePodcast(a).adresse === b) && R.adressePodcast(flux[2][0]).note && !R.adressePodcast(F1).note);
     const pages = ["", "bonjour", "https://podcasts.apple.com/fr/podcast/x/id1", "https://open.spotify.com/show/x", "https://www.radiofrance.fr/franceinter/podcasts/oli", "ftp://exemple.test/a", "https://a b.test/x", "https://moi:secret@exemple.test/x", "javascript:alert(1)"];
     g.verifier("Page d'un podcast ou texte : refusés avec une explication", pages.every(x => R.adressePodcast(x).erreur));
+
+    const son = RADIO.adresse, directs = [[son, son], [` ${son}\n`, son], [son.replace("https", "http"), son], [son.slice(8), son], ["https://exemple.test/direct?liste=a.m3u", "https://exemple.test/direct?liste=a.m3u"],
+      ["https://exemple.test:8443/;stream.mp3", "https://exemple.test:8443/;stream.mp3"]];
+    const pasDirects = [["", "Colle d'abord"], ["https://www.radiofrance.fr/franceinter/mon-petit-france-inter", "la page de la radio"], ["tunein.com/radio/x", "la page de la radio"], ["https://exemple.test/ecoute.m3u8?x=1", "une liste (.m3u8)"],
+      ["https://exemple.test/a.PLS", "une liste (.pls)"], [F1, "l'adresse d'un podcast"], ["bonjour", "pas l'adresse d'un direct"], ["https://a b.test/x", "pas l'adresse d'un direct"], ["https://moi:secret@exemple.test/x", "pas l'adresse d'un direct"],
+      ["javascript:alert(1)", "pas l'adresse d'un direct"], ["file:///etc/passwd", "pas l'adresse d'un direct"]];
+    const malLus = [...directs.filter(([a, b]) => R.adresseRadio(a).adresse !== b), ...pasDirects.filter(([a, mot]) => !R.adresseRadio(a).erreur?.includes(mot))];
+    g.verifier(`Adresse d'une radio : ${directs.length} formes acceptées, ${pasDirects.length} refusées avec la bonne raison`, !malLus.length && R.adresseRadio(directs[2][0]).note && !R.adresseRadio(son).note, json(malLus.map(([a]) => [a, R.adresseRadio(a)])));
+
+    // Suivi des radios : ancien lecteur, lecteur à jour qui refuse, lecteur jamais vu
+    const etatDe = (appliques, refuses = []) => ({ reglages: { appliques, refuses, version: "v" } }), fichier = { radios: [RADIO], volume: 40 }, raison = "10 au plus";
+    const suivis = [etatDe({ volume: 40 }, [{ reglage: "radios", raison: "ce réglage n'existe pas" }]), etatDe({ volume: 40, radios: [] }, [{ reglage: "radios", raison }]), etatDe({ volume: 40, radios: [] }), etatDe({ volume: 40, radios: [RADIO] }), etatDe({}), null]
+      .map(etat => R.suivre(fichier, "v", etat).radios);
+    g.verifier("Radios : « à mettre à jour » seulement pour un lecteur qui ne les connaît pas ; un vrai refus reste un refus", json(suivis.map(x => x.suivi)) === json(["ancien", "refusé", "attente", "reçu", "attente", "attente"]) && suivis[0].raison === null && suivis[1].raison === raison
+      && R.suivre({ radios: [{ adresse: "x", nom: "" }] }, "v", etatDe({ volume: 40 })).radios.suivi === "refusé", json(suivis));
+
+    // Deux parents retirent chacun une des deux dernières radios : une liste vide est permise
+    const radios = (...x) => ({ ...R.valeursDe({}, null).valeurs, radios: x.map(i => ({ adresse: `https://exemple.test/${i}`, nom: `Radio ${i}`, brut: null })) });
+    g.verifier("Radios : deux retraits par deux parents peuvent vider la liste", json(R.comparer(radios(1, 2), radios(1), radios(2)).choix[0]?.deux) === "[]");
 
     // Écriture : le reste du fichier est gardé
     const donnees = { "remarque <b>": { a: [1, 2] }, playlists: [{ adresse: P1, nom: "Un", image: "x.png" }, P2, { adresse: P3 }], attente_podcasts: 45, volume: 30, podcasts: [F1], plus_tard: null };
@@ -721,7 +756,7 @@ const GROUPES = {
     g.verifier("iPhone : icône PNG de 180 points sans transparence, nom court, plein écran", taille(/rel="apple-touch-icon" href="([^"]+)"/.exec(html)[1]) === "180x180 2" && /apple-mobile-web-app-capable" content="yes"/.test(html) && /apple-mobile-web-app-title" content="Lecteur"/.test(html));
     const faux = await new FauxGitHub(DEPARTS, { contenu: CONTENU }).demarrer(), p = await Page.ouvrir(faux);
     const { url, errors, data } = await p.envoyer("Page.getAppManifest"), refus = await p.envoyer("Page.getInstallabilityErrors");
-    g.verifier("Chrome lit le manifeste sans erreur, malgré la politique de sécurité, et propose l'installation", url.endsWith("site.webmanifest?v=2") && !errors.length && json(JSON.parse(data)) === json(m) && !refus.installabilityErrors.filter(x => x.errorId !== "in-incognito").length, json([url, errors, refus]));
+    g.verifier("Chrome lit le manifeste sans erreur, malgré la politique de sécurité, et propose l'installation", url.endsWith("site.webmanifest?v=3") && !errors.length && json(JSON.parse(data)) === json(m) && !refus.installabilityErrors.filter(x => x.errorId !== "in-incognito").length, json([url, errors, refus]));
     return [p];
   },
 
@@ -793,7 +828,7 @@ const GROUPES = {
       { contenu: { podcasts: [{ flux: F1, nom: "Histoires", episodes: 20, erreur: null }, { flux: bestioles.autres[0], nom: "Bestioles", episodes: 20, erreur: null }] } }).demarrer();
     const p = await Page.ouvrir(faux, { sombre: true });
     await p.image("contenu-sombre");
-    const proposes = () => p.js("[...document.querySelectorAll('h3 + .liste > li')].map(x => x.innerText.replace(/\\s+/g, ' '))");
+    const proposes = () => p.js("[...document.querySelector('[data-f=titre-podcasts]').closest('section').querySelectorAll('h3 + .liste > li')].map(x => x.innerText.replace(/\\s+/g, ' '))");
     const debut = await proposes();
     g.verifier("Quatre podcasts proposés ; Bestioles, ajouté avec son autre adresse, est « Déjà ajouté »",
       debut.length === 4 && debut[0].endsWith("Déjà ajouté") && debut.slice(1).every(x => x.endsWith("Ajouter")) && debut[3].includes("Plutôt 7 à 12 ans"), json(debut));
@@ -834,6 +869,200 @@ const GROUPES = {
     await q.enregistrer("Son adresse contient un code personnel");
     g.verifier("Une adresse incomplète n'est jamais recopiée dans les réglages", !f2.ecritures.length);
     return [p, q];
+  },
+
+  async radios(g) {
+    const [france] = globalThis.RADIOS_PROPOSEES, france_ = { adresse: france.adresse, nom: france.nom };
+    const brut = `{\n  "volume": 30,\n  "note": {"a": [1, 2]},\n  "playlists": [{"adresse": "${P1}", "nom": "Un", "image": "x.png"}, "${P2}"],\n  "podcasts": ["${F1}"],\n  "attente_podcasts": 45\n}\n`;
+    const faux = await new FauxGitHub(brut, { contenu: CONTENU }).demarrer(), avant = faux.reglages;
+    const p = await Page.ouvrir(faux, { largeur: 360 });
+    const proposee = () => p.js(`Boolean(A.bouton("Ajouter « ${france.nom} »"))`), ajouter = () => p.js('document.querySelector("[data-f=ajouter-radio]").click()');
+    const cartes = await p.js('[...document.querySelectorAll("section.carte h2")].map(x => x.textContent)');
+    g.verifier("Section Radios, après les podcasts : la phrase sur Internet et les 43 Mo par heure, et rien de reçu ni d'attendu", json(cartes) === json(["Le lecteur", "Playlists", "Podcasts", "Radios", "Retirés récemment"])
+      && await p.contient("Une radio demande Internet : « Mon petit France Inter » utilise 43 Mo par heure.") && await p.contient("Aucune radio.") && await p.pastille("Radios") === null && !await p.contient("mis à jour"), json(cartes));
+    await p.image("radios-vide", "Radios");
+    await p.clic("Réglages");
+    await p.ecrire("champ-volume_max", "80");
+    await p.enregistrer();
+    g.verifier("Un fichier sans radios n'en reçoit pas quand un autre réglage change", json(faux.reglages) === json({ ...avant, volume_max: 80 }), json(faux.reglages));
+    await p.clic("Contenu");
+    const propose = await proposee();
+    await p.clic(`Ajouter « ${france.nom} »`);
+    await p.voir("1 réglage changé");
+    g.verifier("« Mon petit France Inter » : ajoutée en un geste, avec son nom, puis elle n'est plus proposée", propose && !await proposee() && json(await p.liste("Radios")) === json([`${france.nom} | Pas encore enregistrée`])
+      && !await p.contient("Radio proposée") && faux.ecritures.length === 1, json(await p.liste("Radios")));
+    await p.enregistrer();
+    g.verifier("Enregistrée : seule la liste des radios est ajoutée au fichier, tout le reste est gardé", json(faux.reglages) === json({ ...avant, volume_max: 80, radios: [france_] }), json(faux.reglages));
+    g.verifier("En attente, puis reçue quand le lecteur répond", await p.pastille("Radios") === "en attente" && await p.contient("En attente : Radios, Volume maximum."));
+    faux.deposer({ contenu: CONTENU });
+    await p.relire();
+    g.verifier("Radio reçue : « En direct, 43 Mo par heure »", await jusqua(async () => await p.pastille("Radios") === "reçu") && json(await p.liste("Radios")) === json([`${france.nom} | En direct, 43 Mo par heure`]), json(await p.liste("Radios")));
+
+    // Une autre radio, avec son adresse et son nom
+    await p.ecrire("radio", "https://exemple.test/ecoute.m3u");
+    await ajouter();
+    const fausse = await p.voir("C'est une liste (.m3u)") && await p.contient("Il faut un nom : un direct ne donne pas le sien.");
+    await p.ecrire("radio", RADIO.adresse);
+    await ajouter();
+    await jusqua(async () => !await p.contient("C'est une liste (.m3u)"));
+    g.verifier("Adresse ou nom qui manque : chaque champ dit pourquoi, et rien n'est ajouté", fausse && await p.contient("Il faut un nom") && (await p.liste("Radios")).length === 1 && await p.js("document.activeElement.id") === "radio-nom");
+    const pirate = '<img src=x onerror="window.pirate=1">';
+    await p.ecrire("radio-nom", ` ${pirate} `);
+    await p.envoyer("Input.dispatchKeyEvent", { type: "keyDown", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, text: "\r" });
+    await p.voir("1 réglage changé");
+    g.verifier("Adresse, nom, puis Entrée : ajoutée à la fin, les deux champs sont vides ; un nom avec du HTML reste du texte", (await p.liste("Radios"))[1] === `${pirate} | Pas encore enregistrée`
+      && await p.js('document.getElementById("radio").value + document.getElementById("radio-nom").value') === "" && !await p.js("window.pirate || document.querySelectorAll('img').length"), json(await p.liste("Radios")));
+    await p.ecrire("radio", france.adresse);
+    await p.ecrire("radio-nom", "Encore");
+    await ajouter();
+    g.verifier("Radio déjà là : refusée", await p.voir("Cette radio est déjà dans la liste.") && (await p.liste("Radios")).length === 2);
+    await p.enregistrer("L'adresse d'une radio est collée mais pas ajoutée. Appuie sur « Ajouter », ou efface-la.");
+    await p.ecrire("radio", "");
+    await p.enregistrer("Le nom d'une radio est écrit, mais elle n'est pas ajoutée. Appuie sur « Ajouter », ou efface-le.");
+    await p.ecrire("radio-nom", "");
+    g.verifier("Une adresse ou un nom tapés mais pas ajoutés : « Enregistrer » le dit, et n'écrit rien", faux.ecritures.length === 2);
+    await p.clic(`Monter « ${pirate} »`);
+    await p.clic(`Renommer ou retirer « ${pirate} »`);
+    await p.ecrire("champ-nom", "");
+    await p.enregistrer("Il faut un nom : un direct ne donne pas le sien.");
+    const refus = faux.ecritures.length === 2;
+    await p.image("radios-nom-vide", "Radios");
+    await p.ecrire("champ-nom", "Radio essai");
+    await p.enregistrer();
+    g.verifier("Déplacée et renommée ; un nom vide n'est jamais enregistré", refus && json(faux.reglages.radios) === json([RADIO, france_]), json(faux.reglages.radios));
+
+    // Retirée, puis remise
+    await p.clic(`Renommer ou retirer « ${france.nom} »`);
+    await p.clic("Retirer...");
+    const question = await p.voir("Si elle joue, elle continue jusqu'à son arrêt.") && await p.contient("permet de la remettre pendant 30 jours") && !await p.contient("épisode");
+    await p.clic("Retirer");
+    await p.voir("1 réglage changé");
+    const revient = await proposee();
+    await p.enregistrer();
+    await jusqua(() => p.contient(`${france.nom} Radio, retirée le`));
+    g.verifier("Retirée après une question : elle est proposée de nouveau, et « Retirés récemment » la montre avec sa date", question && revient && json(faux.reglages.radios) === json([RADIO]) && await p.contient(`${france.nom} Radio, retirée le`));
+    await p.clic(`Remettre « ${france.nom} »`);
+    await p.voir("1 réglage changé");
+    await p.enregistrer();
+    g.verifier("« Remettre » : de retour avec son nom", json(faux.reglages.radios) === json([RADIO, france_]) && !await proposee());
+    for (const nom of ["Radio essai", france.nom]) {
+      await p.clic(`Renommer ou retirer « ${nom} »`);
+      await p.clic("Retirer...");
+      await p.clic("Retirer");
+      await jusqua(async () => !(await p.liste("Radios") ?? []).some(x => x.startsWith(nom)));
+    }
+    await p.enregistrer();
+    g.verifier("La dernière radio peut être retirée : la liste est vide dans le fichier", json(faux.reglages) === json({ ...avant, volume_max: 80, radios: [] }), json(faux.reglages));
+
+    // Dix au plus, et une autre adresse de la même radio
+    const dix = Array.from({ length: 10 }, (_, i) => ({ adresse: `https://exemple.test/${i}.mp3`, nom: `Radio ${i}` }));
+    const plein = await new FauxGitHub({ ...DEPARTS, radios: dix }, { contenu: CONTENU }).demarrer(), q = await Page.ouvrir(plein);
+    await q.clic(`Ajouter « ${france.nom} »`);
+    const pleine = await q.voir("La liste est pleine : 10 au plus.") && (await q.liste("Radios")).length === 10;
+    const encore = [];
+    for (const adresse of france.autres) {
+      plein.regler({ ...DEPARTS, radios: [{ adresse, nom: adresse.slice(-9) }] });
+      await q.relire();
+      await jusqua(async () => (await q.liste("Radios"))[0]?.startsWith(adresse.slice(-9)));
+      if (await q.js(`Boolean(A.bouton("Ajouter « ${france.nom} »"))`)) encore.push(adresse);
+    }
+    g.verifier("Dix radios au plus. Ajoutée avec une autre de ses adresses, « Mon petit France Inter » n'est plus proposée", pleine && !encore.length, encore.join());
+
+    // Une adresse avec un code personnel : l'état ne le donne pas
+    const code = { adresse: "https://exemple.test/prive.mp3?code=SECRET", nom: "Privée" };
+    plein.regler({ ...DEPARTS, radios: [code] });
+    plein.deposer({ contenu: CONTENU, appliques: { ...DEPARTS, radios: [{ ...code, adresse: "https://exemple.test/prive.mp3?…" }] } });
+    await q.relire();
+    const recue = await jusqua(async () => await q.pastille("Radios") === "reçu");
+    const local = await new FauxGitHub({ playlists: [P1] }).demarrer();
+    local.deposer({ appliques: { playlists: [P1], podcasts: [], radios: [{ ...code, adresse: "https://exemple.test/prive.mp3?…" }] } });
+    const t = await Page.ouvrir(local), montree = json(await t.liste("Radios")) === json(["Privée | En direct"]);
+    await t.clic(`Ajouter « ${france.nom} »`);
+    await t.enregistrer("Retire cette radio, puis ajoute-la avec son adresse entière.");
+    g.verifier("Adresse avec un code personnel : reçue ; connue seulement par le lecteur, elle n'est jamais recopiée sans son code", recue && montree && !local.ecritures.length);
+
+    // Deux parents, chacun une radio
+    const deux = await new FauxGitHub(DEPARTS, { contenu: CONTENU }).demarrer(), [a, b] = await Promise.all([Page.ouvrir(deux), Page.ouvrir(deux)]);
+    await a.clic(`Ajouter « ${france.nom} »`);
+    await a.enregistrer();
+    await b.ecrire("radio", RADIO.adresse);
+    await b.ecrire("radio-nom", RADIO.nom);
+    await b.js('document.querySelector("[data-f=ajouter-radio]").click()');
+    await b.enregistrer("Garder les deux");
+    const phrases = await b.contient("Sur l'autre appareil : « Mon petit France Inter » ajoutée.") && await b.contient("Ici : « Radio essai » ajoutée.");
+    await b.clic("Enregistrer");
+    await b.voir("Enregistré.");
+    g.verifier("Deux parents ajoutent chacun une radio : les deux sont gardées", phrases && deux.reglages.radios.length === 2 && json({ ...deux.reglages, radios: 0 }) === json({ ...DEPARTS, radios: 0 }), json(deux.reglages));
+
+    // Un travail gardé par le site d'avant, qui ne connaissait pas les radios
+    const base = { playlists: [P1, P2].map(adresse => ({ adresse, nom: "", brut: adresse })), podcasts: [{ adresse: F1, nom: "", brut: F1 }], volume_max: 80, volume: 30, episodes_par_podcast: 20, veille_sans_musique: 30, veille_avec_musique: 120 };
+    const vieux = await new FauxGitHub({ ...DEPARTS, radios: [RADIO] }, { contenu: CONTENU }).demarrer();
+    const v = await Page.ouvrir(vieux, { memoire: { "lecteur-musique.brouillon": json({ depot: DEPOT, sha: sha(vieux.branches.main["reglages.json"]), base, valeurs: { ...base, volume: 15 }, saisies: {} }) } });
+    const repris = await v.voir("Tes changements pas encore enregistrés sont toujours là") && (await v.liste("Radios")).length === 1;
+    await v.enregistrer();
+    g.verifier("Travail gardé par l'ancien site : repris, et les radios du fichier restent", repris && json(vieux.reglages) === json({ ...DEPARTS, volume: 15, radios: [RADIO] }), json(vieux.reglages));
+    return [p, q, t, a, b, v];
+  },
+
+  /** L'état vient du vrai lecteur, qui lit le fichier écrit par le site : le code de ce dépôt, puis l'ancien code du Pi. */
+  async lecteurs(g) {
+    const [france] = globalThis.RADIOS_PROPOSEES;
+    const ancien = mkdtempSync(join(tmpdir(), "essai-site-ancien-")), etats = (dossier, texte, ...options) => new Promise((oui, non) => {
+      const x = execFile(PYTHON, [join(RACINE, "outils", "etat_du_lecteur.py"), dossier, ...options], (e, sortie, erreurs) => e ? non(new Error(erreurs.slice(-600))) : oui(JSON.parse(sortie)));
+      x.stdin.end(texte);
+    });
+    const poser = async (faux, p, etat, date = new Date()) => {
+      faux.noter("etat", "etat-lecteur.json", json({ ...etat, date: date.toISOString() }));
+      await p.relire();
+    };
+    try {
+      const tar = join(ancien, "code.tar");
+      execFileSync("git", ["archive", "-o", tar, ANCIEN, "lecteur", "outils"], { cwd: RACINE });
+      execFileSync("tar", ["-xf", tar, "-C", ancien]);
+      const faux = await new FauxGitHub(DEPARTS, { contenu: CONTENU }).demarrer(), p = await Page.ouvrir(faux, { largeur: 360 });
+      await p.clic(`Ajouter « ${france.nom} »`);
+      await p.clic("Réglages");
+      await p.ecrire("champ-volume_max", "60");
+      await p.enregistrer();
+      const texte = faux.branches.main["reglages.json"], [neufs, [vieux]] = await Promise.all([etats(RACINE, texte, "--radio"), etats(ancien, texte)]);
+
+      // Le lecteur de ce dépôt
+      const [lu, ecoute, arret] = neufs;
+      await poser(faux, p, lu);
+      await p.clic("Contenu");
+      g.verifier("Le vrai lecteur a lu le fichier du site : tout est reçu", await jusqua(async () => await p.pastille("Radios") === "reçu") && await p.contient("Le lecteur a reçu tous les réglages.") && !await p.contient("mis à jour"));
+      await p.image("radios", "Radios");
+      await poser(faux, p, ecoute);
+      await p.clic("Maintenant");
+      await p.voir("En direct");
+      const vue = (await p.js('document.querySelector("section.carte").innerText')).replace(/\s+/g, " ").trim();
+      g.verifier("La radio joue : son nom, « En direct » et le volume, sans durée", /^Maintenant En lecture Mon petit France Inter En direct Volume : \d+ % Dernières nouvelles : aujourd'hui à \d\d:\d\d\. Jusqu'à 5 minutes de retard\.$/.test(vue), vue);
+      await p.image("radio-maintenant");
+      await p.clic("Écoute");
+      g.verifier("Aucun avis, signal ni suggestion pour la radio", !await p.contient(france.nom) && await p.contient("Pas encore de cœur.") && await p.contient("Pas encore de signal.") && await p.contient("Rien à retirer pour le moment."));
+      await p.clic("Maintenant");
+      await poser(faux, p, arret);
+      g.verifier("La radio est arrêtée : « En pause », toujours avec son nom", await jusqua(async () => await p.pastille("Maintenant") === "En pause") && await p.contient("Mon petit France Inter En direct"));
+
+      // L'ancien lecteur
+      const attendu = { ...DEPARTS, volume_max: 60 }, garde = Object.fromEntries(Object.keys(attendu).map(cle => [cle, vieux.reglages.appliques[cle]]));
+      g.verifier(`L'ancien lecteur (${ANCIEN}) refuse seulement les radios, et applique tous les autres réglages`, json(vieux.reglages.refuses.map(x => x.reglage)) === json(["radios"]) && json(garde) === json(attendu), json(vieux.reglages));
+      await poser(faux, p, vieux);
+      await p.clic("Contenu");
+      await jusqua(async () => await p.pastille("Radios") === "à mettre à jour");
+      const page = await p.js('document.getElementById("page").innerText');
+      g.verifier("Le site le dit simplement : le lecteur doit être mis à jour, le reste marche. Ni « refusé », ni « erreur », ni rouge", await p.pastille("Radios") === "à mettre à jour" && await p.pastille("Le lecteur") === "à mettre à jour" && await p.pastille("Playlists") === "reçu"
+        && await p.contient("Le lecteur a reçu tous les autres réglages. Les radios arriveront quand le lecteur sera mis à jour.") && await p.contient("Le lecteur doit être mis à jour pour jouer une radio.")
+        && !/refus|erreur|n'existe pas/i.test(page) && !await p.js('document.querySelector(".refuse, .erreur, .grave, nav .alerte")'), page.slice(0, 500));
+      await p.image("radios-ancien-lecteur", "Radios");
+      await p.image("lecteur-ancien-lecteur", "Le lecteur");
+      const sans = await new FauxGitHub(DEPARTS, { contenu: CONTENU }).demarrer(), q = await Page.ouvrir(sans);
+      await poser(sans, q, { ...vieux, reglages: { ...vieux.reglages, refuses: [], version: sha(sans.branches.main["reglages.json"]) } });
+      g.verifier("Ancien lecteur, aucune radio : seule la section des radios parle de la mise à jour", await q.voir("Le lecteur doit être mis à jour pour jouer une radio.") && await q.pastille("Radios") === null && !await q.contient("Les radios arriveront"));
+      return [p, q];
+    } finally {
+      rmSync(ancien, { recursive: true, force: true });      // notre dossier temporaire
+    }
   },
 
   async reglages(g) {
@@ -964,7 +1193,7 @@ const GROUPES = {
       p.erreurs = p.erreurs.filter(e => !/network Failed to load resource/.test(e));
     }), essai(async (faux, p, { lectures }) => {
       // Spotify pas connecté : dit seulement quand le lecteur en est sûr
-      const phrase = "Spotify n'est pas connecté sur le lecteur : seuls les podcasts et les autres fichiers du lecteur marchent", vus = [];
+      const phrase = "Spotify n'est pas connecté sur le lecteur : seuls les podcasts, les radios et les autres fichiers du lecteur marchent", vus = [];
       for (const spotify of [{ soloist: false, connecte: false }, { soloist: false, connecte: null }, { soloist: true, connecte: false }, { soloist: true, connecte: true }, undefined, "x"]) {
         faux.deposer({ contenu: CONTENU, spotify, volume: vus.length });
         const n = lectures(0).length;
@@ -1145,7 +1374,8 @@ const GROUPES = {
 
   async apparence(g) {
     const longues = Array.from({ length: 12 }, (_, i) => "spotify:playlist:" + String(i).padStart(22, "0"));
-    const faux = await new FauxGitHub({ ...DEPARTS, playlists: longues, volume_max: 300 }, { contenu: { playlists: longues.map((adresse, i) => ({ adresse, nom: i % 2 ? "M".repeat(60) : "Une playlist au nom assez long pour deux lignes", titres: 100 + i, erreur: i === 3 ? "Spotify refuse cette playlist : privée, supprimée, ou pas à ce compte" : null })) }, refuses: [{ reglage: "volume_max", raison: "attendu : de 0 à 100" }], recu: false, appliques: { playlists: longues },
+    const directs = Array.from({ length: 9 }, (_, i) => ({ adresse: `https://exemple.test/${"x".repeat(80)}${i}.mp3`, nom: i ? "Une radio au nom assez long pour deux lignes" : "M".repeat(60) }));
+    const faux = await new FauxGitHub({ ...DEPARTS, playlists: longues, radios: directs, volume_max: 300 }, { contenu: { playlists: longues.map((adresse, i) => ({ adresse, nom: i % 2 ? "M".repeat(60) : "Une playlist au nom assez long pour deux lignes", titres: 100 + i, erreur: i === 3 ? "Spotify refuse cette playlist : privée, supprimée, ou pas à ce compte" : null })) }, refuses: [{ reglage: "volume_max", raison: "attendu : de 0 à 100" }], recu: false, appliques: { playlists: longues },
       lecture: { nom: "M".repeat(120), playlist: "Une playlist au nom assez long pour deux lignes", etat: "pause" }, volume: 100, spotify: { connecte: false }, versions: { soloist: "soloist 2.1.1.7 build 1 (20250101)", lecteur: "x".repeat(40) },
       derniere_erreur: { texte: "playlist n° 2 non chargée", depuis: "2026-12-20T08:05" }, suggestions: [{ titre: "spotify:track:" + "A".repeat(22), nom: "M".repeat(100), playlist: "N".repeat(60), raison: "passé 3 fois", jours: ["2026-12-20", "2026-12-21", "2026-12-22"] }],
       avis: Array.from({ length: 9 }, (_, i) => ({ avis: i % 2 ? "aime" : "naime_pas", nom: "Un titre assez long pour passer sur deux lignes " + i, moment: "2026-12-20T08:05:00" })), signaux: [{ signal: "passe", nom: "Un titre", moment: "2026-12-20T08:05:00" }] }).demarrer();
@@ -1177,6 +1407,13 @@ const GROUPES = {
       await p.clic("Retirer...");
       vues.push(await p.js(mesure));
       await p.clic("Annuler");
+      await p.ecrire("radio", "bonjour");
+      await p.js('document.querySelector("[data-f=ajouter-radio]").click()');
+      await p.voir("Ce n'est pas l'adresse d'un direct.");
+      await p.clic(`Renommer ou retirer « ${directs[0].nom} »`);
+      vues.push(await p.js(mesure));
+      if (largeur === 320 || largeur === 1280) await p.image(`radios-longues-${largeur}`, "Radios");
+      await p.ecrire("radio", "");
       await p.clic("Réglages");
       await p.ecrire("champ-volume", "x");
       await p.enregistrer("Un nombre de 0 à 100");
@@ -1230,7 +1467,7 @@ try {
     try {
       const pages = await essai(g) || [];
       const erreurs = pages.flatMap(p => p.erreurs);
-      if (pages.length) g.verifier("Aucune erreur dans la console", !erreurs.length, erreurs.join(" ; ").slice(0, 600));
+      if (pages.length) g.verifier("Aucune erreur dans la console, ni élément mal construit dans la page", !erreurs.length, erreurs.join(" ; ").slice(0, 600));
     } catch (e) {
       g.verifier("Le groupe va jusqu'au bout", false, e.stack.split("\n").slice(0, 6).join("\n    "));
     }

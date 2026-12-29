@@ -1,13 +1,13 @@
 "use strict";
 
-// « Retirés récemment » : les playlists et les podcasts retirés depuis 30 jours. La liste n'est écrite nulle
+// « Retirés récemment » : les playlists, les podcasts et les radios retirés depuis 30 jours. La liste n'est écrite nulle
 // part : elle vient de l'historique de reglages.json, que GitHub garde. Elle est donc la même pour les deux
 // parents, elle voit aussi un retrait fait à la main dans GitHub, et le fichier du lecteur ne change pas.
 globalThis.Retires = (() => {
-  const { LISTES, valeursDe, identite, identiteCourte, estObjet } = Regles, { texteCourt } = Outils;
+  const { LISTES, ADRESSE, valeursDe, identite, identiteCourte, estObjet } = Regles, { texteCourt } = Outils;
   const GARDES = 30;            // jours, comme les fichiers d'un podcast retiré (lecteur/podcasts.py)
 
-  /** Les deux listes d'une version du fichier ; null pour une liste absente ou fausse : le lecteur l'ignore aussi. */
+  /** Les listes d'une version du fichier ; null pour une liste absente ou fausse : le lecteur l'ignore aussi. */
   function listes(texte) {
     let donnees;
     try {
@@ -61,7 +61,7 @@ globalThis.Retires = (() => {
     }
     const liste = calculer(versions, depart), noms = new Map();
     for (const x of liste.filter(x => !x.nom)) {
-      const contenu = (await etatAvant(x.date))?.contenu?.[x.cle], mot = x.cle === "playlists" ? "adresse" : "flux";
+      const contenu = (await etatAvant(x.date))?.contenu?.[x.cle], mot = ADRESSE[x.cle];
       const vu = Array.isArray(contenu) ? contenu.find(y => estObjet(y) && identiteCourte(y[mot]) === identiteCourte(x.adresse)) : null;
       if (texteCourt(vu?.nom)) noms.set(identite(x.adresse), texteCourt(vu.nom));
     }
