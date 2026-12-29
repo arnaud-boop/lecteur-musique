@@ -179,6 +179,11 @@ musique/
 - Sans Internet, ou si Soloist n'est pas connecté au compte Spotify, les playlists
   Spotify sont grisées. Si Spotify s'arrête faute d'Internet, le lecteur affiche la
   première playlist hors ligne.
+- Sur le Pi, Soloist démarré sans Internet ne se connecte pas seul au compte Spotify quand Internet
+  revient. Le lecteur lui laisse 20 s, puis relance son service, puis encore 1, 5, 15 et 30 min plus
+  tard s'il le faut. Jamais en veille ni en mode configuration, et la musique hors ligne continue. À la
+  3e relance, l'état le dit aux parents. Variable du service : `LECTEUR_SOLOIST=systemd`. Sans elle
+  (sur le Mac), le lecteur ne relance jamais Soloist.
 - Les playlists Spotify sont relues toutes les 10 min. Si la dernière lecture a échoué, elles le sont
   aussi dès qu'Internet revient, au plus une fois par minute.
 - Lecture : mpv sur le Pi ; AVFoundation (macOS) dans le simulateur, sans rien
@@ -379,7 +384,7 @@ dossier `/docs` > Save. L'adresse apparaît sur la même page, après 10 min au 
 - `lecteur/rendu.py` : dessin des écrans (240 x 240 pixels).
 - `lecteur/simulateur.py` : écran et boutons dans le navigateur.
 - `lecteur/pirate_audio.py` : écran et boutons du Pi (carte Pirate Audio).
-- `lecteur/soloist.py` : connexion à l'API WebSocket de Soloist.
+- `lecteur/soloist.py` : connexion à l'API WebSocket de Soloist, et sa relance sur le Pi.
 - `lecteur/bibliotheque.py` : playlists, titres et images (API Web de Spotify,
   et dossiers de fichiers hors ligne).
 - `lecteur/joueur_local.py` et `lecteur/joueur_mac.js` : lecture des fichiers
@@ -427,6 +432,8 @@ dossier `/docs` > Save. L'adresse apparaît sur la même page, après 10 min au 
 - `outils/essai_demarrage.py` : essais automatiques du démarrage : Internet ou horloge en retard,
   coupure de courant pendant l'écriture d'une playlist, d'une image ou du jeton. Avec un faux Spotify
   sur ce Mac.
+- `outils/essai_soloist.py` : essais automatiques de la relance de Soloist, avec un faux Soloist et une
+  fausse commande `systemctl`.
 - `outils/essai_3e.py` : essais automatiques de l'échange avec le dépôt privé et des podcasts
   retirés, avec un faux GitHub sur ce Mac : aucun essai n'appelle le vrai.
 - `outils/essai_site.mjs` : essais automatiques du site, avec un faux GitHub et un Chrome caché

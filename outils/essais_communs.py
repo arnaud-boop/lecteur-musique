@@ -327,9 +327,9 @@ class Groupe:
         cfg.update(plus)
         return cfg
 
-    def lecteur(self, cfg=None, wifi_simule=None, avant_demarrage=None, manquent=0):
+    def lecteur(self, cfg=None, wifi_simule=None, avant_demarrage=None, manquent=0, compte=True):
         """Crée et démarre un lecteur dans le dossier local/ du groupe, et attend qu'il soit prêt.
-        manquent : nombre de playlists que l'essai empêche d'arriver."""
+        manquent : nombre de playlists que l'essai empêche d'arriver ; compte : Soloist est connecté à Spotify."""
         cfg = cfg or self.cfg()
         with _creation:
             config.LOCAL, config.CACHE = self.local, self.local / "cache"
@@ -349,7 +349,7 @@ class Groupe:
         L.demarrer()
         attendu = len(cfg.get("playlists") or []) + len(charger_locales(self.musique)) - manquent
         attendre(lambda: L.ecran != "chargement" and len(L.playlists) == attendu
-                 and L.soloist_ok and L.spotify_connecte, 5)
+                 and (not compte or L.soloist_ok and L.spotify_connecte), 5)
         self.L = L
         self._lecteurs.append(L)
         return L

@@ -50,7 +50,7 @@ from .etat import AVIS_MAX, SIGNAUX_MAX, Etat
 from .joueur_local import creer_joueur
 from .podcasts import Podcasts, cle_flux
 from .signaux import Signaux, calculer_suggestions
-from .soloist import Soloist
+from .soloist import Soloist, creer_relance
 from .wifi import creer_wifi
 
 # Durées, en secondes
@@ -90,6 +90,10 @@ REPRISE_MIN = 360.0       # on retient la position des fichiers de plus de 6 min
 REPRISE_RECUL = 5.0       # à la reprise, on recule de 5 s pour retrouver le fil
 SAUVER_POSITION = 10.0
 SPOTIFY_SUR = 60.0        # sans Spotify depuis 1 min : on le dit aux parents. Avant, il se connecte peut-être
+# Internet est là, Soloist répond, mais il n'est pas connecté au compte Spotify : on le relance (Pi seulement)
+SOLOIST_SEUL = 20.0       # il a d'abord ce temps pour se connecter seul
+RELANCES = (60.0, 300.0, 900.0, 1800.0)     # attente après la 1re relance, la 2e, la 3e, puis toutes les autres
+RELANCE_AVIS = 3          # à la 3e relance, on le dit aux parents, une seule fois
 MEME_ERREUR = 3600.0      # la même erreur revenue dans l'heure n'est pas une nouvelle erreur
 IMAGES_PAR_SECONDE = 8
 
@@ -164,11 +168,16 @@ class Lecteur:
         self.en_ligne = True
         self.hors_ligne_force = False   # simulateur : « couper Internet »
         self.prochaine_verification = 0.0
+        self.internet_vu = False        # une vérification a réussi depuis la dernière coupure
 
         # Soloist et protections
         self.soloist_ok = False
         self.spotify_connecte = None    # Soloist connecté au compte Spotify (message auth_state) ; None : pas encore su
         self.sans_spotify_depuis = time.monotonic()     # dernier moment connecté, ou début d'une connexion
+        self.relancer_soloist = creer_relance()     # None sur le Mac
+        self.relances = 0               # relances de suite, sans connexion au compte
+        self.prochaine_relance = 0.0
+        self.relance_en_cours = False   # la commande de relance n'est pas finie
         self.etat = {}
         self.dernier_ok = None      # (playlist autorisée, titre) joués en dernier
         self.derniere_ecoute = -1e9 # dernier moment où sa musique Spotify jouait
@@ -310,6 +319,7 @@ class Lecteur:
                         self.sans_autorisation = None
                         self._recharger_playlists()
                 self._relire_au_retour(maintenant)
+                self._surveiller_soloist(maintenant)
                 # Wi-Fi coupé (veille) ou pas encore reconnecté : inutile de chercher Internet.
                 # Au réveil, on regarde dès que le Wi-Fi est revenu.
                 if maintenant >= self.prochaine_verification and self.wifi.connecte():
@@ -343,6 +353,7 @@ class Lecteur:
                 print("Internet :", "disponible" if ev[1] else "indisponible", flush=True)
                 self.sans_spotify_depuis = time.monotonic()
             self.en_ligne = ev[1]
+            self.internet_vu = not self._hors_ligne()
             if self.retour_internet == "attendu" and not self._hors_ligne():
                 self.retour_internet = "vu"
         elif genre == "simulation":
@@ -755,6 +766,40 @@ class Lecteur:
                   f"pas connecté au compte Spotify (choisir « {self.cfg['nom_appareil']} » "
                   "dans l'application Spotify)", flush=True)
         self.spotify_connecte = connecte
+
+    def _surveiller_soloist(self, t):
+        """Relance Soloist quand Internet est là et qu'il reste sans compte Spotify, de moins en moins
+        souvent. Soloist qui ne répond pas n'est pas relancé ici : systemd s'en occupe."""
+        if not self.relancer_soloist:
+            return
+        if self._hors_ligne():
+            self.internet_vu = False
+        if self.spotify_connecte or not self.internet_vu:
+            self.relances, self.prochaine_relance = 0, t + SOLOIST_SEUL
+        elif self.spotify_connecte is None or not self.soloist_ok or self.relance_en_cours or self.ecran in AU_REPOS:
+            # Il démarre, il ne répond pas, sa relance n'est pas finie, ou le lecteur est au repos : ensuite,
+            # il aura encore son temps.
+            self.prochaine_relance = max(self.prochaine_relance, t + SOLOIST_SEUL)
+        elif t >= self.prochaine_relance:
+            attente = RELANCES[min(self.relances, len(RELANCES) - 1)]
+            self.relances += 1
+            self.prochaine_relance = t + attente
+            print("Soloist : toujours pas connecté au compte Spotify, avec Internet. Relance n° "
+                  f"{self.relances}, la suivante dans {attente / 60:.0f} min s'il le faut", flush=True)
+            if self.relances == RELANCE_AVIS:
+                self._noter_erreur("Spotify ne se connecte pas, même après plusieurs relances")
+            self.relance_en_cours = True    # avant de démarrer le fil : jamais deux relances à la fois
+            threading.Thread(target=self._relancer_soloist, name="relance", daemon=True).start()
+
+    def _relancer_soloist(self):
+        try:
+            probleme = self.relancer_soloist()
+        except Exception as e:
+            probleme = type(e).__name__
+        finally:
+            self.relance_en_cours = False   # toujours, sinon plus aucune relance
+        if probleme:
+            print("Soloist : relance impossible :", probleme, flush=True)
 
     def _proteger(self):
         """Seulement les playlists autorisées, au volume qu'elle a choisi. En veille et en mode
