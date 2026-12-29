@@ -573,6 +573,8 @@ def essai_commandes_mpv(g):
                and ("set_property", "start", "none") in m.envoyees)
     code = Path(joueur_local.__file__).read_text()
     g.verifier("mpv est lancé sans script extérieur", '"--ytdl=no"' in code and '"--load-scripts=no"' in code)
+    g.verifier("mpv ne reprend pas le volume gardé pour Soloist, et n'y touche pas (niveau réel : essai_volume.py)",
+               'env={**os.environ, "PIPEWIRE_PROPS": self.FLUX}' in code and joueur_local.JoueurMpv.FLUX == "{ state.restore-props = false }")
 
 
 def fichier_wav(g, secondes):
