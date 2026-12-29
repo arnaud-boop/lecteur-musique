@@ -3,14 +3,37 @@
 Bibliothèque standard seulement. La connexion est permanente et se rétablit
 toute seule. Chaque message reçu est passé à `sur_evenement(dict)`, en plus
 de deux messages internes : {"type": "_connecte"} et {"type": "_deconnecte"}.
+
+Sur le Pi, le lecteur peut aussi relancer Soloist (creer_relance). Démarré sans Internet, Soloist ne se
+reconnecte pas seul au compte Spotify, et son API n'a pas de commande pour le lui demander.
 """
 import base64
 import json
 import os
 import socket
 import struct
+import subprocess
+import sys
 import threading
 import time
+
+RELANCE = ("systemctl", "--user", "restart", "soloist.service")     # sans sudo : le service est à ce compte
+RELANCE_MAX = 30.0      # secondes
+
+
+def creer_relance(environ=os.environ):
+    """La fonction qui relance Soloist, ou None. Seul le service du Pi la demande (LECTEUR_SOLOIST=systemd) :
+    sur le Mac, Soloist est lancé à la main, et le lecteur n'y touche jamais."""
+    return relancer if sys.platform == "linux" and environ.get("LECTEUR_SOLOIST") == "systemd" else None
+
+
+def relancer():
+    """Relance le service. Renvoie None si c'est fait, sinon pourquoi. Peut durer : hors du fil du lecteur."""
+    try:
+        r = subprocess.run(RELANCE, stdin=subprocess.DEVNULL, capture_output=True, timeout=RELANCE_MAX)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return type(e).__name__
+    return f"code {r.returncode}" if r.returncode else None
 
 
 class Soloist:

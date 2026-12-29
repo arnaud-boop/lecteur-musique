@@ -14,6 +14,8 @@ Environment=PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
 Environment=LECTEUR_WIFI=networkmanager
 # Le vrai écran et les vrais boutons (sans cette ligne : le simulateur, sur http://127.0.0.1:8090)
 Environment=LECTEUR_ECRAN=pirate-audio
+# Soloist resté sans compte Spotify malgré Internet : le lecteur relance son service (sans cette ligne : jamais)
+Environment=LECTEUR_SOLOIST=systemd
 ExecStart=/usr/bin/python3 -m lecteur
 Restart=always
 RestartSec=2

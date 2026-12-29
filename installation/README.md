@@ -71,8 +71,11 @@ Une version de Soloist expire 90 jours après sa fabrication. Pour prendre la de
 ## Vérifier
 
     systemctl --user status lecteur soloist pipewire
-    journalctl --user -u lecteur -u soloist -n 50
+    journalctl -b _SYSTEMD_USER_UNIT=lecteur.service      # le lecteur, depuis le démarrage
+    journalctl -b _SYSTEMD_USER_UNIT=soloist.service      # Soloist
     wpctl status                  # la sortie audio choisie a une étoile
+
+`journalctl --user -u lecteur` ne donne rien sur le Pi.
 
 Dans le journal du lecteur, attendu : `Pirate Audio, écran : prêt` et `Pirate Audio, boutons : prêt`.
 Sinon, la ligne dit ce qui manque et quoi faire. « écran : prêt » veut dire que le système a ouvert
