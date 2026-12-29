@@ -73,9 +73,12 @@ A en haut à gauche, B en bas à gauche, X en haut à droite, Y en bas à droite
   de volume s'affiche 2 s. Si l'écran est éteint, le premier appui court règle déjà
   le volume.
 - De 0 au volume maximum (`volume_max` dans `local/lecteur.json`, 100 % par défaut).
-- Le même volume vaut pour Spotify et pour les fichiers. Le lecteur retient son
-  dernier volume dans `local/volume.json`, et le retrouve au redémarrage. Avant son
-  premier réglage, il part du réglage `volume` de `local/lecteur.json`.
+- Le même volume vaut pour Spotify, les fichiers et la radio, avec la même courbe. Sur
+  le Pi, WirePlumber garde le volume du flux de Soloist : le flux de mpv est réglé pour
+  ne pas le reprendre.
+- Le lecteur retient son dernier volume dans `local/volume.json`, et le retrouve au
+  redémarrage. Avant son premier réglage, il part du réglage `volume` de
+  `local/lecteur.json`.
 
 ## Veille
 
@@ -466,6 +469,8 @@ dossier `/docs` > Save. L'adresse apparaît sur la même page, après 10 min au 
   fausse commande `systemctl`.
 - `outils/essai_radio.py` : essais automatiques de la radio, avec un faux moteur audio, puis avec celui de
   la machine et un faux direct muet sur ce Mac : aucun essai n'appelle une vraie radio.
+- `outils/essai_volume.py` : essais du niveau réel des fichiers et de la radio, comparé à celui d'un faux
+  Soloist, à une sortie muette. Sur le Pi ou dans la machine virtuelle seulement (mpv et PipeWire).
 - `outils/essai_3e.py` : essais automatiques de l'échange avec le dépôt privé et des podcasts
   retirés, avec un faux GitHub sur ce Mac : aucun essai n'appelle le vrai.
 - `outils/essai_site.mjs` : essais automatiques du site, avec un faux GitHub et un Chrome caché

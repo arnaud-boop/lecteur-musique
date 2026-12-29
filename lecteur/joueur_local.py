@@ -123,6 +123,11 @@ class JoueurMpv:
         "demuxer-max-bytes": "2MiB", "demuxer-max-back-bytes": "0",
     }
 
+    # WirePlumber garde le volume de chaque flux, et le redonne au suivant du même rôle. mpv et Soloist ont le
+    # même rôle, « Music » : sans cette ligne, le volume de Soloist s'ajoute à celui de mpv, et tout sort trop
+    # faible. Avec elle, le flux de mpv reste à 100 %, et il ne change pas non plus le volume gardé pour Soloist.
+    FLUX = "{ state.restore-props = false }"
+
     def __init__(self):
         self._prise = os.path.join(tempfile.gettempdir(), f"lecteur-mpv-{os.getpid()}.sock")
         self._verrou = threading.Lock()
@@ -138,6 +143,7 @@ class JoueurMpv:
             self._proc = subprocess.Popen(
                 ["mpv", "--no-config", "--ytdl=no", "--load-scripts=no", "--idle=yes", "--no-video",
                  "--no-terminal", "--keep-open=yes", f"--input-ipc-server={self._prise}"],
+                env={**os.environ, "PIPEWIRE_PROPS": self.FLUX},
                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         if self._sock is None:
             for _ in range(50):
