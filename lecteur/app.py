@@ -24,15 +24,17 @@ Y en bas à droite.
 - X et Y maintenus 5 s : mode configuration, pour ajouter un réseau Wi-Fi avec un téléphone
   (configuration.py). Y quitte, X change de code QR. La musique se met en pause.
 
-Deux sources de musique :
+Trois sources :
 - « spotify » : les playlists autorisées, jouées par Soloist ;
 - « local » : les fichiers du lecteur, joués sans Internet (joueur_local.py), dont les
-  podcasts téléchargés automatiquement (podcasts.py).
+  podcasts téléchargés automatiquement (podcasts.py) ;
+- « radio » : un direct par Internet, joué par le même moteur que les fichiers. Pas de liste de titres, pas
+  d'avis, pas de signaux. X l'arrête, et le reprend au direct. Un direct n'est jamais en pause : il est fermé.
 
 Les parents changent les réglages dans un dépôt privé, et le lecteur y dépose son état
 (echange.py). Un nouveau réglage ne coupe jamais le titre en cours ; seul un volume maximum
-plus bas s'applique tout de suite. Ordre des playlists : celles de Spotify et les podcasts, dans
-l'ordre des parents, puis les autres dossiers.
+plus bas s'applique tout de suite. Ordre des playlists : celles de Spotify, les podcasts et les
+radios, dans l'ordre des parents, puis les autres dossiers.
 """
 import json
 import queue
@@ -89,6 +91,11 @@ SUIVI_SIGNAUX = 0.5       # signaux d'écoute : on regarde le titre en cours tou
 REPRISE_MIN = 360.0       # on retient la position des fichiers de plus de 6 min (histoires)
 REPRISE_RECUL = 5.0       # à la reprise, on recule de 5 s pour retrouver le fil
 SAUVER_POSITION = 10.0
+# Radio : le direct ne vient pas, ou se coupe
+RADIO_SILENCE = 10.0      # pas de son depuis ce temps : il est coupé
+RADIO_FINI = 1.0          # le moteur dit que le direct est fini : on lui laisse au moins ce temps après l'ouverture
+RADIO_ESSAIS = (2.0, 5.0, 10.0)     # attente avant chaque nouvel essai ; après le dernier, on renonce
+RADIO_STABLE = 60.0       # après 1 min de son, le compte des essais repart de zéro
 SPOTIFY_SUR = 60.0        # sans Spotify depuis 1 min : on le dit aux parents. Avant, il se connecte peut-être
 # Internet est là, Soloist répond, mais il n'est pas connecté au compte Spotify : on le relance (Pi seulement)
 SOLOIST_SEUL = 20.0       # il a d'abord ce temps pour se connecter seul
@@ -154,6 +161,9 @@ class Lecteur:
         self.joueur = creer_joueur()
         self.local = None           # {"playlist", "index", "uri", "duree", "position", "joue"}
         self.sursis_local = None    # podcast retiré pendant l'écoute : une playlist avec ce seul épisode
+        # Radio choisie : {"uri", "nom", "adresse", "joue": elle l'écoute, "son": le son sort, "essais",
+        # "prochain": moment du prochain essai, "ouvert", "entendu", "depuis": moments}
+        self.radio = None
         self.fichier_positions = config.LOCAL / "positions.json"
         self.positions = self._lire_positions()
         self.prochain_suivi = 0.0
@@ -248,8 +258,7 @@ class Lecteur:
     def resume(self):
         """Petit résumé de l'état, pour les essais automatiques et le simulateur."""
         try:
-            lecture = self._vue_lecture_locale() if self.source == "local" and self.local \
-                else self._vue_lecture_spotify()
+            lecture = self._vue_lecture()
         except Exception:   # l'état change dans l'autre fil : on réessaiera au prochain appel
             lecture = None
         en_cours = None
@@ -259,6 +268,7 @@ class Lecteur:
                 "position_s": round(lecture["position_ms"] / 1000, 1),
                 "duree_s": round(lecture["duree_ms"] / 1000, 1),
                 "en_pause": lecture["en_pause"],
+                "direct": bool(lecture.get("direct")),
             }
         return {
             "ecran": self.ecran,
@@ -272,6 +282,7 @@ class Lecteur:
             "ouverte": self.ouverte,
             "sel_titre": self.sel_titre,
             "local": self.local,
+            "radio": {cle: self.radio[cle] for cle in ("nom", "joue", "son", "essais")} if self.radio else None,
             "en_cours": en_cours,
             "volume": self.volume,
             "veille": self.ecran == "veille",
@@ -424,6 +435,7 @@ class Lecteur:
         n = len(playlists)
         idx = self._index_playlist(sel_uri)
         self.sel_playlist = idx if idx is not None else min(self.sel_playlist, max(0, n - 1))
+        self._oublier_radio_retiree()
         idx = self._index_playlist(ancienne["uri"]) if ancienne else None
         self.ouverte = idx if idx is not None else min(self.ouverte, max(0, n - 1))
         if ancienne and idx is None:
@@ -465,10 +477,10 @@ class Lecteur:
         self.playlists_attente = recus.get("playlists")
         self.cfg.update({cle: valeur for cle, valeur in recus.items() if cle != "playlists"})
         self.podcasts_recus = recus.get("podcasts")
-        if "podcasts" in change and self.ecran != "chargement":
-            # Retiré, remis, renommé ou déplacé : visible tout de suite. Un nouveau arrive après son
-            # téléchargement.
-            self._playlists_chargees([p for p in self.playlists if p.get("source") != "local"])
+        if {"podcasts", "radios"} & set(change) and self.ecran != "chargement":
+            # Retiré, remis, renommé ou déplacé : visible tout de suite. Un nouveau podcast arrive après
+            # son téléchargement.
+            self._playlists_chargees([p for p in self.playlists if p.get("source") not in ("local", "radio")])
         if self.volume > self._volume_max():
             self.volume = self._volume_max()
             if self.fichier_volume.exists():
@@ -487,7 +499,7 @@ class Lecteur:
         return {**playlist, "nom_origine": nom, "nom": self.noms.get(playlist["uri"]) or nom}
 
     def _ranger_dossiers(self):
-        """Les podcasts dans l'ordre des parents et avec leur nom, puis les autres dossiers. Un
+        """Les podcasts dans l'ordre des parents et avec leur nom, les radios, puis les autres dossiers. Un
         podcast retiré disparaît, mais les fichiers ajoutés par les parents dans son dossier restent."""
         podcasts = self.cfg.get("podcasts") or []
         rangs = {cle_flux(p): i for i, p in reversed(list(enumerate(podcasts)))}
@@ -506,7 +518,12 @@ class Lecteur:
                     autres.append({**dossier, "titres": titres})
             else:
                 autres.append(dossier)
-        return [p for _, p in sorted(choisis, key=lambda x: x[0])] + autres
+        return [p for _, p in sorted(choisis, key=lambda x: x[0])] + self._radios() + autres
+
+    def _radios(self):
+        """Les radios des parents : des lignes de la liste, sans titres."""
+        return [{"uri": "radio:" + r["adresse"], "nom": r["nom"], "adresse": r["adresse"], "titres": [],
+                 "source": "radio"} for r in self.cfg.get("radios") or []]
 
     def _episode_cache(self, uri):
         """Ce fichier est encore là, mais son podcast a été retiré."""
@@ -621,6 +638,11 @@ class Lecteur:
     def _instantane(self):
         """Ce que les parents verront, lu dans le fil du lecteur. Rien de long ici."""
         titre = self._titre_pour_signaux()
+        lecture = {"titre": titre["uri"], "nom": titre["nom"], "playlist": titre["playlist"],
+                   "etat": "lecture" if titre["joue"] else "pause", "source": self.source} if titre else None
+        if self.source == "radio" and self.radio:       # jamais son adresse : elle peut contenir un code personnel
+            lecture = {"titre": None, "nom": self._nom_radio(), "playlist": "En direct",
+                       "etat": "lecture" if self.radio["joue"] else "pause", "source": "radio"}
         presents = self._presents()
         avis = []
         for uri in reversed(self.details_avis):
@@ -631,8 +653,7 @@ class Lecteur:
         regles = {cle: self.cfg.get(cle, config.DEFAUT[cle]) for cle in reglages.ACCEPTES}
         return {
             "veille": self.ecran == "veille",
-            "lecture": {"titre": titre["uri"], "nom": titre["nom"], "playlist": titre["playlist"],
-                        "etat": "lecture" if titre["joue"] else "pause", "source": self.source} if titre else None,
+            "lecture": lecture,
             "volume": self.volume,
             "spotify": {"soloist": self.soloist_ok, "connecte": self._spotify_pour_parents()},
             "reglages": regles,
@@ -683,10 +704,10 @@ class Lecteur:
         return self.hors_ligne_force or not self.en_ligne or not self.wifi.connecte()
 
     def _disponible(self, playlist):
-        """Les fichiers du lecteur sont toujours disponibles ; Spotify demande Internet, et
-        Soloist joignable et connecté au compte Spotify."""
-        return playlist.get("source") == "local" or (
-            not self._hors_ligne() and self.soloist_ok and bool(self.spotify_connecte))
+        """Les fichiers du lecteur sont toujours disponibles ; une radio demande Internet ; Spotify
+        demande aussi Soloist, joignable et connecté au compte Spotify."""
+        return playlist.get("source") == "local" or (not self._hors_ligne() and (
+            playlist.get("source") == "radio" or self.soloist_ok and bool(self.spotify_connecte)))
 
     def _simulation_hors_ligne(self, hors_ligne):
         self.hors_ligne_force = hors_ligne
@@ -697,11 +718,16 @@ class Lecteur:
             # aux fichiers se fait ensuite, une seule fois, quand Soloist annonce l'arrêt
             # (dans _soloist), comme lors d'une vraie coupure.
             self.soloist.commande("pause")
+        elif hors_ligne and self.source == "radio" and self.radio["joue"]:
+            self.joueur.arreter()       # le direct se coupe ; _suivre_radio le voit, comme une vraie coupure
 
     def _basculer_hors_ligne(self):
         """Spotify s'est arrêté faute d'Internet : on propose sa musique hors ligne."""
         print("Spotify arrêté sans Internet : passage aux playlists du lecteur", flush=True)
         self.signaux.fin("hors_ligne")
+        self._proposer_hors_ligne()
+
+    def _proposer_hors_ligne(self):
         idx = next((i for i, p in enumerate(self.playlists) if p.get("source") == "local"), None)
         if idx is not None:
             self.sel_playlist = idx
@@ -821,10 +847,10 @@ class Lecteur:
             volume = self.etat.get("volume")
             if volume is not None and volume != self.volume:
                 self.soloist.commande("set_volume", volume=self.volume)
-        if self.source == "local":
-            # Elle écoute les fichiers du lecteur : Spotify ne doit pas jouer en même temps.
+        if self.source in ("local", "radio"):
+            # Elle écoute les fichiers du lecteur ou la radio : Spotify ne doit pas jouer en même temps.
             if self.etat.get("status") == "playing" and maintenant > self.transition_jusqua:
-                print("Spotify a démarré pendant l'écoute hors ligne -> pause", flush=True)
+                print("Spotify a démarré pendant l'écoute hors ligne ou la radio -> pause", flush=True)
                 self.soloist.commande("pause")
             return
         contexte = self._contexte()
@@ -869,6 +895,8 @@ class Lecteur:
     def _jouer(self, contexte, titre_uri=None):
         """Démarre une playlist Spotify à un titre précis : API Web d'abord, contournement sinon."""
         self._pause_locale()
+        self._fermer_radio()
+        self.radio = None
         self.sursis = None              # elle a choisi autre chose
         self.source = "spotify"
         self.pause_demandee = False
@@ -916,6 +944,7 @@ class Lecteur:
         if self.etat.get("is_active") and self.etat.get("status") == "playing":
             self.soloist.commande("pause")
         self._sauver_position(forcer=True)
+        self._fermer_radio()
         position = 0.0
         if reprendre:
             sauvee = self.positions.get(titre["uri"], 0.0)
@@ -927,7 +956,7 @@ class Lecteur:
             self._noter_erreur(f"fichier illisible : {titre['nom']}")
             return False
         self.joueur.jouer()
-        self.sursis = self.sursis_local = None      # elle a choisi autre chose
+        self.sursis = self.sursis_local = self.radio = None     # elle a choisi autre chose
         self.source = "local"
         self.local = {"playlist": playlist["uri"], "index": idx_titre, "uri": titre["uri"],
                       "duree": duree, "position": position, "joue": True}
@@ -1047,6 +1076,109 @@ class Lecteur:
         tmp.write_text(json.dumps(self.positions, ensure_ascii=False))
         tmp.replace(self.fichier_positions)
 
+    # Radio : un direct par Internet
+
+    def _choisir_radio(self, idx):
+        """X sur une radio de la liste. Celle qui joue déjà n'est pas coupée. Renvoie False si rien ne joue."""
+        radio = self.playlists[idx]
+        if self.source == "radio" and self.radio["uri"] == radio["uri"] and self.radio["joue"]:
+            return True
+        if not self.joueur:
+            print("Pas de lecteur audio pour la radio", flush=True)
+            return False
+        self._pause_locale()
+        self._fermer_radio()
+        self.signaux.fin("radio")                   # la radio ne compte pas : ni titre passé, ni écoute
+        self.sursis = self.sursis_local = self.local = None     # elle a choisi autre chose
+        self.source = "radio"
+        self.radio = {"uri": radio["uri"], "nom": radio["nom"], "adresse": radio["adresse"], "joue": False,
+                      "son": False, "essais": 0, "prochain": None}
+        self._lancer_radio()
+        return True
+
+    def _lancer_radio(self):
+        """Elle veut l'écouter : toujours au direct, jamais à l'endroit de l'arrêt."""
+        if self.etat.get("is_active") and self.etat.get("status") == "playing":
+            self.soloist.commande("pause")
+        self.radio.update(joue=True, essais=0)
+        self._ouvrir_direct(time.monotonic())
+
+    def _ouvrir_direct(self, t):
+        self.radio.update(son=False, ouvert=t, entendu=t, depuis=t, prochain=None)
+        self.prochain_suivi = t + SUIVI_LOCAL
+        # La vérification d'Internet a jusqu'à 30 s de retard : on essaie même si elle a échoué.
+        if self.hors_ligne_force or not self.wifi.connecte() \
+                or not self.joueur.ouvrir_direct(self.radio["adresse"], self.volume / 100):
+            self._radio_coupee(t)
+
+    def _suivre_radio(self, t):
+        r = self.radio
+        if self.source != "radio" or not r or not r["joue"] or t < self.prochain_suivi:
+            return
+        self.prochain_suivi = t + SUIVI_LOCAL
+        if r["prochain"] is not None:               # entre deux essais
+            if t >= r["prochain"]:
+                self._ouvrir_direct(t)
+            return
+        etat = self.joueur.etat_direct()
+        if etat and etat["joue"]:
+            if not r["son"]:
+                print("Radio : en direct", flush=True)
+                r["son"], r["depuis"], self._sale = True, t, True
+            r["entendu"] = t
+            if t - r["depuis"] >= RADIO_STABLE:
+                r["essais"] = 0
+        elif t - r["entendu"] >= (RADIO_FINI if etat is None or etat["fini"] else RADIO_SILENCE):
+            self._radio_coupee(t)
+
+    def _radio_coupee(self, t):
+        """Quelques essais, de plus en plus espacés. Ensuite, comme Spotify sans Internet : la liste, sur sa
+        première playlist hors ligne."""
+        r = self.radio
+        self.joueur.arreter()
+        r["son"], self._sale = False, True
+        if r["essais"] < len(RADIO_ESSAIS):
+            attente = RADIO_ESSAIS[r["essais"]]
+            r["essais"] += 1
+            r["prochain"] = t + attente
+            print(f"Radio : pas de son. Essai n° {r['essais']} dans {attente:.0f} s", flush=True)
+            return
+        print("Radio : toujours pas de son, passage aux playlists du lecteur", flush=True)
+        if not self._hors_ligne():
+            self._noter_erreur("une radio ne répond pas")
+        self._fermer_radio()
+        self._proposer_hors_ligne()
+
+    def _fermer_radio(self):
+        """Le direct est fermé, pas mis en pause : il n'utilise plus Internet."""
+        r = self.radio
+        if not r:
+            return
+        if r["joue"]:
+            self.joueur.arreter()
+            r.update(joue=False, son=False, prochain=None)
+        self._oublier_radio_retiree()
+
+    def _oublier_radio_retiree(self):
+        """Retirée par les parents : elle joue jusqu'à son arrêt, puis elle ne reprend pas."""
+        if not self.radio or self.radio["joue"] or self._index_playlist(self.radio["uri"]) is not None:
+            return
+        self.radio, self.source = None, "spotify"
+        if self.ecran == "lecture":
+            self.superposition, self.ecran = None, "playlists"
+        elif self.ecran == "config" and self.ecran_avant == "lecture":
+            self.ecran_avant = "playlists"
+
+    def _basculer_radio(self):
+        if self.radio["joue"]:
+            self._fermer_radio()
+        elif not self._hors_ligne():
+            self._lancer_radio()
+
+    def _nom_radio(self):
+        """Le nom d'aujourd'hui : les parents peuvent le changer pendant l'écoute."""
+        return (self._playlist_par_uri(self.radio["uri"]) or self.radio)["nom"]
+
     # Boutons
 
     def _bouton(self, nom, appuye, t):
@@ -1085,6 +1217,7 @@ class Lecteur:
 
     def _tick(self, t):
         self._suivre_local(t)
+        self._suivre_radio(t)
         self._suivre_selection(t)
         self._appliquer_playlists(t)
         if self.soloist_ok and self.spotify_connecte:
@@ -1124,8 +1257,9 @@ class Lecteur:
                 continue
             elif nom in ("A", "B") and self.ecran == "lecture" and d >= APPUI_LONG:
                 self.consommes.add(nom)
-                self.signaux.action("precedent" if nom == "A" else "suivant")
-                self._sauter(-1 if nom == "A" else 1)
+                if self.source != "radio":          # une radio n'a pas de titre suivant
+                    self.signaux.action("precedent" if nom == "A" else "suivant")
+                    self._sauter(-1 if nom == "A" else 1)
             elif nom in ("A", "B") and self.ecran == "titres" and d >= APPUI_LONG:
                 self.consommes.add(nom)
                 self._aime_selection(nom == "A")
@@ -1162,7 +1296,10 @@ class Lecteur:
             elif nom == "B":
                 self.sel_playlist = min(max(0, len(self.playlists) - 1), self.sel_playlist + 1)
             elif nom == "X" and self.playlists and self._disponible(self.playlists[self.sel_playlist]):
-                self._ouvrir(self.sel_playlist)
+                if self.playlists[self.sel_playlist].get("source") != "radio":
+                    self._ouvrir(self.sel_playlist)
+                elif self._choisir_radio(self.sel_playlist):
+                    self.ecran = "lecture"
             elif nom == "Y" and self._peut_revenir():
                 self.ecran = "lecture"
         elif e == "titres":
@@ -1190,11 +1327,15 @@ class Lecteur:
                 self._changer_volume(1)
             elif nom == "B":
                 self._changer_volume(-1)
+            elif nom == "X" and self.source == "radio":
+                self._basculer_radio()
             elif nom == "X":
                 self._basculer_pause_locale() if local else self._lecture_pause()
             elif nom == "Y":
                 idx = self._index_playlist(self._uri_en_cours())
-                if idx is not None:
+                if idx is not None and self.source == "radio":
+                    self.sel_playlist, self.ecran = idx, "playlists"
+                elif idx is not None:
                     self._ouvrir(idx)
                 else:
                     self.ecran = "playlists"
@@ -1245,8 +1386,8 @@ class Lecteur:
             self._appliquer_volume()
 
     def _appliquer_volume(self):
-        """Le même volume pour les fichiers et pour Spotify."""
-        if self.local and self.joueur:
+        """Le même volume pour les fichiers, la radio et Spotify."""
+        if (self.local or self.radio) and self.joueur:
             self.joueur.volume(self.volume / 100)
         # Soloist inactif ou contournement en cours : _proteger remettra le volume ensuite.
         if self.etat.get("is_active") and time.monotonic() > self.silence_jusqua:
@@ -1389,6 +1530,7 @@ class Lecteur:
 
     def _tout_mettre_en_pause(self):
         self._pause_locale()
+        self._fermer_radio()
         if self.etat.get("is_active") and self.etat.get("status") == "playing":
             self.pause_demandee = True
             self.soloist.commande("pause")
@@ -1399,8 +1541,8 @@ class Lecteur:
     def _entrer_configuration(self):
         """X et Y 5 s : la musique se met en pause, et le Wi-Fi sert à ajouter un réseau."""
         self.superposition = None
-        self.ecran_avant = self.ecran
         self._tout_mettre_en_pause()
+        self.ecran_avant = self.ecran
         self.podcasts.suspendre()
         self.podcasts.interrompre()     # le Wi-Fi va changer : le téléchargement reprendra après
         self.echange.suspendre()
@@ -1546,22 +1688,30 @@ class Lecteur:
         return bool(self.etat.get("is_active")) and self.etat.get("status") == "playing"
 
     def _uri_en_cours(self):
-        """La playlist en cours, quelle que soit la source."""
+        """La playlist ou la radio en cours, quelle que soit la source."""
+        if self.source == "radio":
+            return self.radio["uri"] if self.radio else None
         if self.source == "local" and self.local:
             return self.local["playlist"]
         return self._contexte()
 
     def _titre_en_cours(self):
+        if self.source == "radio":
+            return None
         if self.source == "local" and self.local:
             return self.local["uri"]
         return self._item_uri()
 
     def _joue(self):
+        if self.source == "radio":
+            return bool(self.radio and self.radio["joue"])
         if self.source == "local" and self.local:
             return self.local["joue"]
         return self._en_lecture()
 
     def _peut_revenir(self):
+        if self.source == "radio":
+            return bool(self.radio)
         if self.source == "local":
             return bool(self.local)
         return self._autorise(self._contexte(), self._item_uri())
@@ -1590,6 +1740,22 @@ class Lecteur:
         self._sale = False
         image = rendu.dessiner(self._vue(), self.biblio.image, t)
         self.sortie.afficher(image, self.allume or bool(self.superposition))
+
+    def _vue_lecture(self):
+        if self.source == "radio":
+            return self._vue_lecture_radio()
+        return self._vue_lecture_locale() if self.source == "local" and self.local else self._vue_lecture_spotify()
+
+    def _vue_lecture_radio(self):
+        if not self.radio:
+            return None
+        joue = self.radio["joue"]
+        return {
+            "nom": self._nom_radio(), "artistes": "En direct", "source": "radio", "direct": True,
+            "duree_ms": 0, "position_ms": 0, "en_pause": not joue, "avis": None,
+            "attend": joue and not self.radio["son"],
+            "indisponible": not joue and self._hors_ligne(),
+        }
 
     def _vue_lecture_spotify(self):
         item = self.etat.get("item") or {}
@@ -1640,9 +1806,9 @@ class Lecteur:
         return {
             "ecran": self.ecran,
             "allume": self.allume,
-            # Sans Soloist, le lecteur reste utilisable s'il a des fichiers hors ligne.
-            "soloist_ok": self.soloist_ok or any(p.get("source") == "local" for p in self.playlists),
-            "autre_appareil": (not local and self.soloist_ok and bool(self.etat)
+            # Sans Soloist, le lecteur reste utilisable s'il a des fichiers hors ligne ou une radio.
+            "soloist_ok": self.soloist_ok or any(p.get("source") in ("local", "radio") for p in self.playlists),
+            "autre_appareil": (self.source != "radio" and not local and self.soloist_ok and bool(self.etat)
                                and not self.etat.get("is_active")),
             "hors_ligne": self._hors_ligne(),
             "playlists": self.playlists,
@@ -1659,7 +1825,7 @@ class Lecteur:
             "volume": self.volume,
             "volume_max": self._volume_max(),
             "pas_volume": PAS_VOLUME,
-            "lecture": self._vue_lecture_locale() if local else self._vue_lecture_spotify(),
+            "lecture": self._vue_lecture(),
             "superposition": self.superposition,
             "configuration": self.configuration.vue() if self.configuration else None,
         }

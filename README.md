@@ -218,6 +218,26 @@ Chaque podcast devient une playlist hors ligne, par exemple pour l'avion.
 - Deux adresses du même podcast (l'une mène à l'autre par une redirection) : une seule est
   téléchargée, et l'état dit « même podcast que... ».
 
+## Radios
+
+Une radio est un direct par Internet, par exemple « Mon petit France Inter ». Rien n'est enregistré.
+
+- Réglage `radios`, dans `local/lecteur.json` ou dans `reglages.json` : une liste vide au départ.
+  Pour « Mon petit France Inter » :
+  `{"adresse": "https://icecast.radiofrance.fr/monpetitfranceinter-midfi.aac", "nom": "Mon petit France Inter"}`
+- L'adresse est celle du son (MP3, AAC, Ogg ou FLAC), pas celle d'une page ni d'une liste (`.m3u`, `.pls`).
+  Sur le Pi, une adresse qui renvoie vers une autre ne marche pas : donner la dernière.
+- Internet utilisé par cette adresse : 43 Mo par heure (96 kbit/s). La même en `midfi.mp3` : 58 Mo
+  (128 kbit/s), et en `hifi.aac` : 86 Mo (192 kbit/s).
+- Dans la liste, les radios viennent après les podcasts et avant les autres dossiers. Leur image est
+  dessinée par le lecteur : la couleur vient du nom.
+- X lance le direct, sans liste de titres. X encore le ferme, et X le reprend au direct. A et B règlent le
+  volume. Maintenus, ils ne font rien. Pas d'avis, et rien dans les signaux ni les suggestions.
+- En veille et en mode configuration, le direct est fermé.
+- Sans Internet, la radio est grisée. Si le son ne vient pas ou se coupe, le lecteur réessaie après 2 s,
+  5 s et 10 s. Un arc tourne sur l'image pendant ce temps. Ensuite, il montre sa première playlist hors
+  ligne. Durées : `RADIO_SILENCE` et `RADIO_ESSAIS`, dans `lecteur/app.py`.
+
 ## Réglages à distance et état (dépôt privé)
 
 Les parents changent les réglages dans un dépôt GitHub privé, et le lecteur y dépose son état.
@@ -229,6 +249,7 @@ Réglages : fichier `reglages.json`, branche `main`, écrit par les parents, jam
 {
   "playlists": ["spotify:playlist:...", {"adresse": "spotify:playlist:...", "nom": "Nom affiché"}],
   "podcasts": ["https://...", {"flux": "https://...", "nom": "Nom affiché"}],
+  "radios": [{"adresse": "https://...", "nom": "Nom affiché"}],
   "episodes_par_podcast": 20,
   "volume": 30,
   "volume_max": 100,
@@ -239,13 +260,14 @@ Réglages : fichier `reglages.json`, branche `main`, écrit par les parents, jam
 ```
 
 - Le lecteur le lit toutes les minutes quand il a Internet. Un réglage absent ne change rien.
-- Limites : 1 à 50 playlists, 30 podcasts au plus (adresses `https://`), 1 à 100 épisodes, volumes
-  de 0 à 100, veilles de 5 à 720 min, attente des podcasts de 0 à 240 min.
+- Limites : 1 à 50 playlists, 30 podcasts et 10 radios au plus (adresses `https://`), 1 à 100
+  épisodes, volumes de 0 à 100, veilles de 5 à 720 min, attente des podcasts de 0 à 240 min.
 - Nom affiché d'une playlist ou d'un podcast : facultatif, 60 caractères au plus. Sans lui, la
   playlist garde son nom de Spotify, et le podcast le sien. Nom de playlist faux : seul le nom est
-  ignoré. Nom de podcast faux : la nouvelle liste des podcasts est refusée.
-- Un mot inconnu à côté de `adresse`, `flux` ou `nom` est ignoré et signalé dans l'état. La playlist
-  ou le podcast marche quand même.
+  ignoré. Nom de podcast faux : la nouvelle liste des podcasts est refusée. Le nom d'une radio est
+  obligatoire : un direct ne donne pas le sien.
+- Un mot inconnu à côté de `adresse`, `flux` ou `nom` est ignoré et signalé dans l'état. La playlist,
+  le podcast ou la radio marche quand même.
 - Changer le nom ou l'ordre des playlists ne touche ni à la musique, ni aux cœurs, ni aux signaux.
   L'état donne le nom affiché, jamais celui de Spotify.
 - La même adresse de podcast en `http://` et en `https://` est le même podcast : son dossier et ses
@@ -264,7 +286,9 @@ Réglages : fichier `reglages.json`, branche `main`, écrit par les parents, jam
 - Podcast retiré pendant l'écoute : pareil, l'épisode en cours va jusqu'au bout, puis la musique
   s'arrête. « Retiré » veut dire absent d'une liste de podcasts valide, reçue du dépôt : un fichier
   illisible, une liste refusée ou absente ne retirent rien.
-- Ses fichiers sont effacés après 30 jours, même avec un cœur. Le cœur reste dans le journal. Les
+- Radio retirée pendant l'écoute : elle disparaît de la liste, et continue jusqu'à son arrêt (X, veille,
+  autre musique). Ensuite, elle ne reprend pas.
+- Les fichiers d'un podcast retiré sont effacés après 30 jours, même avec un cœur. Le cœur reste dans le journal. Les
   30 jours se comptent avec l'heure donnée par GitHub, si deux lectures de suite s'accordent :
   l'horloge du Pi peut être fausse, et ne fait rien effacer. Remis avant, le podcast revient avec
   ses fichiers et ses cœurs. Les fichiers, les dossiers et la pochette ajoutés par les parents ne sont
@@ -282,7 +306,7 @@ Réglages : fichier `reglages.json`, branche `main`, écrit par les parents, jam
   suggestions, connexion Spotify (« non » seulement après 1 min sans connexion), versions du code et
   de Soloist, place libre, dernière erreur. 60 Ko au plus.
 - Jamais : nom de réseau, mot de passe, clé, nom de compte, ni ce qui suit « ? » dans l'adresse
-  d'un podcast (écrit `?…`, pour dire que l'adresse n'est pas entière).
+  d'un podcast ou d'une radio (écrit `?…`, pour dire que l'adresse n'est pas entière).
 - Déposé seulement si quelque chose change (la date et la place libre seules ne comptent pas), au
   plus toutes les 5 min. Trois exceptions :
   - une fois par nouvelle version de `reglages.json`, dès que les réglages sont en place, même si
@@ -327,8 +351,8 @@ Cinq onglets. Le site s'ouvre sur Maintenant :
 - Écoute : titres à retirer peut-être, avec la raison et un bouton qui ouvre le titre dans Spotify
   (c'est là-bas que le parent le retire), cœurs, visages tristes et 30 derniers signaux. Pas de
   bouton pour un épisode de podcast ou un fichier du lecteur. Pas de temps d'écoute.
-- Contenu : ajouter, retirer, ranger et renommer les playlists et les podcasts, et remettre ce qui a
-  été retiré depuis 30 jours.
+- Contenu : ajouter, retirer, ranger et renommer les playlists, les podcasts et les radios, et
+  remettre ce qui a été retiré depuis 30 jours.
 - Réglages : volumes, épisodes gardés, durées de veille.
 - Santé : Spotify connecté ou non, place libre, dernière erreur, playlists et podcasts qui ne se
   chargent pas, versions du lecteur et de Soloist. Une version de Soloist marche 90 jours : alerte
@@ -353,6 +377,9 @@ Comment il marche :
 - Reçu, en attente ou refusé : le site compare `reglages.json` et l'état. Il lit l'état du lecteur,
   sinon celui du simulateur. La réponse du lecteur arrive en 1 à 2 min : après « Enregistrer », le
   site relit toutes les 15 s tant qu'un réglage est en attente, 3 min au plus, puis toutes les 60 s.
+- « À mettre à jour » : le lecteur a une version sans les radios. Il garde tous ses autres réglages, et
+  relit `reglages.json` en entier après sa mise à jour. Le site le voit à l'état : il donne tous les
+  réglages que ce lecteur connaît.
 - Spotify pas connecté sur le lecteur : une ligne le dit dans la carte « Le lecteur ».
 - Deux parents en même temps : le site montre ce qui est différent et demande quoi garder.
 - La clé et l'adresse du dépôt privé sont dans la mémoire du navigateur (noms qui commencent par
@@ -360,7 +387,9 @@ Comment il marche :
   appareil » efface tout. Un dépôt public est refusé, à la connexion et avant chaque enregistrement.
 - Les autres sites de la même adresse github.io peuvent lire cette mémoire : n'y mettre que des
   sites de confiance.
-- Podcasts proposés : une courte liste, dans `docs/podcasts.js`, facile à compléter.
+- Podcasts et radios proposés : deux courtes listes, `docs/podcasts.js` et `docs/radios.js`, faciles à
+  compléter. Une radio ajoutée n'est plus proposée. Avant d'en proposer une autre, l'essayer avec le
+  lecteur, et compter ses Mo par heure.
 - Après un changement du site : augmenter le numéro `?v=` partout dans `docs/index.html` et dans
   `docs/site.webmanifest`, pour que les téléphones prennent les nouveaux fichiers.
 
@@ -387,7 +416,7 @@ dossier `/docs` > Save. L'adresse apparaît sur la même page, après 10 min au 
 - `lecteur/soloist.py` : connexion à l'API WebSocket de Soloist, et sa relance sur le Pi.
 - `lecteur/bibliotheque.py` : playlists, titres et images (API Web de Spotify,
   et dossiers de fichiers hors ligne).
-- `lecteur/joueur_local.py` et `lecteur/joueur_mac.js` : lecture des fichiers
+- `lecteur/joueur_local.py` et `lecteur/joueur_mac.js` : lecture des fichiers et des radios
   (mpv sur le Pi, AVFoundation sur le Mac).
 - `lecteur/podcasts.py` : téléchargement automatique des podcasts.
 - `lecteur/reseau.py` : le lecteur a-t-il Internet ?
@@ -413,8 +442,9 @@ dossier `/docs` > Save. L'adresse apparaît sur la même page, après 10 min au 
   enregistrement, Contenu et Réglages. `vues.js` : Maintenant, Écoute et Santé. `etat.js` : lecture
   de l'état. `retires.js` : ce qui a été retiré, d'après l'historique. `regles.js` : contrôle des
   réglages (les mêmes que `lecteur/reglages.py`), liens collés, changements de deux parents.
-  `github.js` : demandes à GitHub. `outils.js` : textes, dates et boutons. `podcasts.js` : podcasts
-  proposés. `site.webmanifest` et `icone-*.png` : l'app de l'écran d'accueil.
+  `github.js` : demandes à GitHub. `outils.js` : textes, dates et boutons. `podcasts.js` et
+  `radios.js` : podcasts et radios proposés. `site.webmanifest` et `icone-*.png` : l'app de l'écran
+  d'accueil.
 - `outils/essai_3a.py` : essais de l'étape 3a.
 - `outils/essai_3g.py` : essais automatiques du volume, des boutons et des avis
   (étape 3g), sans Soloist, sans son et sans toucher au dossier `local/`.
@@ -434,10 +464,14 @@ dossier `/docs` > Save. L'adresse apparaît sur la même page, après 10 min au 
   sur ce Mac.
 - `outils/essai_soloist.py` : essais automatiques de la relance de Soloist, avec un faux Soloist et une
   fausse commande `systemctl`.
+- `outils/essai_radio.py` : essais automatiques de la radio, avec un faux moteur audio, puis avec celui de
+  la machine et un faux direct muet sur ce Mac : aucun essai n'appelle une vraie radio.
 - `outils/essai_3e.py` : essais automatiques de l'échange avec le dépôt privé et des podcasts
   retirés, avec un faux GitHub sur ce Mac : aucun essai n'appelle le vrai.
 - `outils/essai_site.mjs` : essais automatiques du site, avec un faux GitHub et un Chrome caché
   (Node 22 ou plus récent, Google Chrome).
+- `outils/etat_du_lecteur.py` : l'état que le vrai lecteur dépose après avoir lu un `reglages.json`, pour
+  les essais du site. Il marche aussi avec le code d'une ancienne version.
 - `outils/cas_reglages.json` : réglages justes et faux, avec la réponse attendue. La même liste sert
   aux essais du lecteur et du site.
 - `outils/essais_communs.py` : faux Soloist, faux lecteur de fichiers, faux serveur de

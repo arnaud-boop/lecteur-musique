@@ -6,6 +6,7 @@ le rôle du bouton voisin. Ta fille lit peu : on montre surtout des images.
 """
 import math
 import unicodedata
+import zlib
 
 from PIL import Image, ImageDraw, ImageFont
 
@@ -25,6 +26,7 @@ ACCENT = (255, 199, 64)
 ROSE = (255, 96, 128)
 BLEU = (110, 170, 255)
 VERT = (64, 190, 120)
+COULEURS_RADIO = [(225, 85, 80), (50, 150, 125), (80, 130, 225), (160, 100, 205)]    # pas de jaune : l'égaliseur l'est
 
 COINS = {"A": (14, 30), "B": (14, 210), "X": (226, 30), "Y": (226, 210)}
 
@@ -34,6 +36,7 @@ POLICES = [
 ]
 _polices = {}
 _masques = {}
+_radios = {}
 
 
 def police(taille):
@@ -90,9 +93,9 @@ def _ecran_playlists(img, v, image_de, t):
     i = v["sel_playlist"]
     playlist = playlists[i]
     disponible = v["disponibles"][i]
-    coller(img, image_de(playlist.get("image"), 150), 45, 12, 150)
+    coller(img, _pochette(playlist, image_de), 45, 12, 150)
     if not disponible:
-        # Playlist Spotify sans Internet (ou Soloist pas connecté au compte) : grisée, avec un nuage barré.
+        # Playlist Spotify ou radio sans Internet (ou Soloist pas connecté au compte) : grisée, avec un nuage barré.
         voile(img, (45, 12, 195, 162), 0.65)
         d = ImageDraw.Draw(img)
         badge_hors_ligne(d, 120, 87)
@@ -150,11 +153,20 @@ def _ecran_lecture(img, v, image_de, t):
         note(d, 120, 90, 60, ETEINT)
         coins(d, {"Y": ("retour", True)})
         return
-    coller(img, image_de(lecture.get("image"), 150), 45, 8, 150)
+    coller(img, _pochette(lecture, image_de), 45, 8, 150)
     zone = (45, 8, 195, 158)
+    direct, indisponible = lecture.get("direct"), lecture.get("indisponible")
     if v["autre_appareil"]:
         voile(img, zone, 0.7)
         telephone(d, 120, 83, TEXTE)
+    elif indisponible:
+        voile(img, zone, 0.65)
+        badge_hors_ligne(d, 120, 83)
+    elif lecture.get("attend"):
+        # La radio arrive, ou essaie de revenir après une coupure
+        voile(img, zone, 0.45)
+        debut = (t * 300) % 360
+        d.arc((95, 58, 145, 108), debut, debut + 270, fill=ACCENT, width=7)
     elif lecture["en_pause"]:
         voile(img, zone, 0.45)
         icone(d, "pause", 120, 83, TEXTE, r=22)
@@ -162,7 +174,12 @@ def _ecran_lecture(img, v, image_de, t):
     texte(img, lecture["nom"], police(19), 26, 164, 188, TEXTE, t)
     texte(img, lecture["artistes"], police(13), 26, 189, 188, GRIS, t, defiler=False)
     x0, x1, y = 36, 204, 217
-    d.rounded_rectangle((x0, y - 3, x1, y + 3), 3, fill=PISTE)
+    if direct:
+        # Pas de durée, donc pas de barre : un point rose quand le son sort
+        muet = lecture["en_pause"] or lecture["attend"]
+        d.ellipse((115, y - 5, 125, y + 5), fill=PISTE if muet else ROSE)
+    else:
+        d.rounded_rectangle((x0, y - 3, x1, y + 3), 3, fill=PISTE)
     if lecture["duree_ms"]:
         part = max(0.0, min(1.0, lecture["position_ms"] / lecture["duree_ms"]))
         d.rounded_rectangle((x0, y - 3, x0 + max(6, int((x1 - x0) * part)), y + 3), 3, fill=ACCENT)
@@ -170,7 +187,7 @@ def _ecran_lecture(img, v, image_de, t):
     coins(d, {
         "A": ("plus", v["volume"] < v["volume_max"]),
         "B": ("moins", v["volume"] > 0),
-        "X": ("pause" if joue else "lecture", True),
+        "X": ("pause" if joue else "lecture", not indisponible),
         "Y": ("retour", True),
     })
 
@@ -379,6 +396,30 @@ def coller(img, source, x, y, taille, rayon=14):
     if source.size != (taille, taille):
         source = source.resize((taille, taille))
     img.paste(source, (x, y), _masques[cle])
+
+
+def _pochette(element, image_de):
+    """L'image d'une playlist ou du titre en cours. Celle d'une radio est dessinée ici."""
+    return image_radio(element["nom"]) if element.get("source") == "radio" else image_de(element.get("image"), 150)
+
+
+def image_radio(nom, taille=150):
+    """Un poste de radio. La couleur vient du nom : deux radios se distinguent."""
+    couleur = COULEURS_RADIO[zlib.crc32(nom.encode()) % len(COULEURS_RADIO)]
+    if (couleur, taille) not in _radios:
+        # Deux fois trop grand, puis réduit : bords lisses
+        img = Image.new("RGB", (taille * 2, taille * 2), couleur)
+        d, u = ImageDraw.Draw(img), taille * 2 / 100
+        d.line((38 * u, 36 * u, 68 * u, 12 * u), fill=BLANC, width=int(3 * u))
+        d.ellipse((65 * u, 9 * u, 71 * u, 15 * u), fill=BLANC)
+        d.rounded_rectangle((16 * u, 34 * u, 84 * u, 82 * u), 9 * u, fill=BLANC)
+        d.ellipse((23 * u, 42 * u, 55 * u, 74 * u), fill=FOND)
+        d.ellipse((33 * u, 52 * u, 45 * u, 64 * u), fill=couleur)
+        d.rounded_rectangle((61 * u, 44 * u, 77 * u, 52 * u), 2 * u, fill=FOND)
+        for x in (65, 74):
+            d.ellipse(((x - 3.5) * u, 61 * u, (x + 3.5) * u, 68 * u), fill=FOND)
+        _radios[couleur, taille] = img.resize((taille, taille), Image.LANCZOS)
+    return _radios[couleur, taille]
 
 
 def voile(img, zone, force):

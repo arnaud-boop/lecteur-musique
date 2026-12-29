@@ -1,4 +1,4 @@
-"""Lecture des fichiers audio du lecteur (écoute hors ligne).
+"""Lecture des fichiers audio du lecteur (écoute hors ligne), et des radios en direct.
 
 Deux moteurs, avec les mêmes fonctions :
 - sur le Pi : mpv, piloté par sa prise de commande JSON ;
@@ -10,6 +10,11 @@ Fonctions communes :
     jouer(), pause(), arreter(), aller(position), volume(v)
     etat() -> {"position": s, "duree": s, "joue": bool}, ou None
 Le volume va de 0 à 1.
+
+Une radio n'a ni durée ni position, et le réseau peut être lent : rien n'attend.
+    ouvrir_direct(adresse, volume) -> True si la demande est partie ; le son vient plus tard
+    etat_direct() -> {"joue": le son sort, "fini": coupé ou refusé}, ou None si le moteur ne répond pas
+    arreter() ferme le direct, et la connexion avec lui ; volume(v) vaut aussi pour lui
 """
 import atexit
 import json
@@ -87,6 +92,13 @@ class JoueurMac:
             return None
         return r
 
+    def ouvrir_direct(self, adresse, volume=1.0):
+        return "erreur" not in self._commande(c="direct", adresse=adresse, volume=float(volume))
+
+    def etat_direct(self):
+        r = self._commande(c="etat_direct")
+        return None if "erreur" in r else r
+
     def _fermer(self):
         if self._proc and self._proc.poll() is None:
             try:
@@ -103,6 +115,13 @@ class JoueurMpv:
     À la fin d'un fichier, mpv s'arrête sur la dernière image (keep-open) : il ne joue plus, et
     annonce une position un peu avant la durée. Le son, lui, va jusqu'au bout.
     """
+    # Pour une radio seulement. mpv n'ouvre que l'adresse donnée : pas de renvoi vers une autre, et du son,
+    # pas une liste d'autres adresses. Rien n'est gardé du passé : au débit d'une radio, 50 Mo de mémoire en 1 h.
+    DIRECT = {
+        "demuxer": "+lavf", "demuxer-lavf-o": "format_whitelist=[mp3,aac,ogg,flac]", "access-references": "no",
+        "stream-lavf-o": "max_redirects=0", "tls-verify": "yes", "network-timeout": "10",
+        "demuxer-max-bytes": "2MiB", "demuxer-max-back-bytes": "0",
+    }
 
     def __init__(self):
         self._prise = os.path.join(tempfile.gettempdir(), f"lecteur-mpv-{os.getpid()}.sock")
@@ -117,8 +136,8 @@ class JoueurMpv:
         if self._proc is None or self._proc.poll() is not None:
             self._sock = None
             self._proc = subprocess.Popen(
-                ["mpv", "--no-config", "--idle=yes", "--no-video", "--no-terminal", "--keep-open=yes",
-                 f"--input-ipc-server={self._prise}"],
+                ["mpv", "--no-config", "--ytdl=no", "--load-scripts=no", "--idle=yes", "--no-video",
+                 "--no-terminal", "--keep-open=yes", f"--input-ipc-server={self._prise}"],
                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         if self._sock is None:
             for _ in range(50):
@@ -139,7 +158,8 @@ class JoueurMpv:
                 self._demarrer()
                 self._requete += 1
                 n = self._requete
-                self._sock.sendall((json.dumps({"command": list(args), "request_id": n}) + "\n").encode())
+                commande = args[0] if isinstance(args[0], dict) else list(args)
+                self._sock.sendall((json.dumps({"command": commande, "request_id": n}) + "\n").encode())
                 while True:  # mpv envoie aussi des événements : on attend notre réponse
                     reponse = json.loads(self._fichier.readline())
                     if reponse.get("request_id") == n:
@@ -192,6 +212,20 @@ class JoueurMpv:
         fini = bool(self._propriete("eof-reached"))
         joue = not self._propriete("pause") and not fini
         return {"position": position, "duree": duree, "joue": joue}
+
+    def ouvrir_direct(self, adresse, volume=1.0):
+        self._commande("stop")
+        self._commande("set_property", "volume", round(volume * 100))
+        self._commande("set_property", "start", "none")     # la position du dernier fichier
+        self._commande("set_property", "pause", False)
+        r = self._commande({"name": "loadfile", "url": adresse, "flags": "replace", "options": self.DIRECT})
+        return r.get("error") == "success"
+
+    def etat_direct(self):
+        vide, attend = self._propriete("idle-active"), self._propriete("core-idle")
+        if vide is None or attend is None:
+            return None
+        return {"joue": not attend, "fini": bool(vide or self._propriete("eof-reached"))}
 
     def _fermer(self):
         if self._proc and self._proc.poll() is None:
